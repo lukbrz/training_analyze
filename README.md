@@ -148,7 +148,9 @@ Marks on the watch's laps are saved. Marks on a split or on physical laps last u
 
 The split length is typed as a plain number for **metres** (`300`) or with a time unit for **time** (`60s`, `1m`, `1:30`). The **Total** column shows the running time after each lap. It restarts in each section. "Interval only" (`f`) hides the other two sections.
 
-A multisport activity (e.g. a triathlon) shows one section per leg. You can split pool swims the same way as runs and rides. If an activity varies in intensity (a structured workout), the app joins splits that your watch's Auto Lap cut in the middle of a planned interval.
+A multisport activity (e.g. a triathlon) shows one section per leg. You can split pool swims the same way as runs and rides.
+
+**Pool swims:** your watch only starts a new lap when you press the lap button, so a set like 12×50m swum without pressing it is recorded as one 600m lap, rests included. The app finds the reps and rests inside such a lap from the watch's per-length data. Rests your watch noticed itself (Auto Rest) always split the lap. Rests it missed are counted into the next length, so a set shows as every second length (for 50s; every fourth for 100s) being several seconds longer than the others; when that pattern is clear over at least 4 reps, the lap is split and the extra time becomes the rest. A split lap's reps are numbered after the watch's lap — `21.1`, `21.2`, … — with `rest` rows between them, so lap numbers still match Garmin Connect. Swims synced before this change are split after a Reprocess (`r`); the server does that by itself overnight. If an activity varies in intensity (a structured workout), the app joins splits that your watch's Auto Lap cut in the middle of a planned interval.
 
 ### Calendar & training load
 

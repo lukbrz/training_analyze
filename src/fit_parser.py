@@ -7,6 +7,7 @@ import fitparse
 import fitparse.base
 import fitparse.records
 
+import pool_swim
 import storage
 from models import ActivitySummary, Lap, RecordPoint, sport_name
 
@@ -129,6 +130,8 @@ def parse(
 
     _fill_lap_averages(raw_laps, samples)
     raw_laps = _merge_autolap_splits(raw_laps)
+    if session.get_value("sub_sport") == "lap_swimming" and len(sessions) == 1:
+        raw_laps = _split_pool_laps(raw_laps, fitfile, session.get_value("pool_length"), samples, offset)
     # With no structured workout the watch stamps every lap 'active' (plain runs, races,
     # multisport legs) — that says nothing about which laps were efforts, so only trust the
     # intensity as an interval marker when it actually varies across the activity.
@@ -147,6 +150,7 @@ def parse(
             total_descent_m=raw["total_descent_m"],
             is_interval=structured and raw["intensity"] in INTERVAL_INTENSITIES,
             sport=raw["sport"],
+            label=raw.get("label"),
         )
         for lap_index, raw in enumerate(raw_laps, start=1)
     ]
@@ -295,6 +299,7 @@ def _merge_autolap_splits(raw_laps: list[dict]) -> list[dict]:
             duration_s = prev["duration_s"] + raw["duration_s"]
             distance_m = prev["distance_m"] + raw["distance_m"]
             merged[-1] = {
+                "utc_start": prev["utc_start"],
                 "start_time_local": prev["start_time_local"],
                 "duration_s": duration_s,
                 "distance_m": distance_m,
@@ -313,6 +318,59 @@ def _merge_autolap_splits(raw_laps: list[dict]) -> list[dict]:
         else:
             merged.append(dict(raw))
     return merged
+
+
+def _split_pool_laps(raw_laps: list[dict], fitfile, pool_length_m: float | None, samples: "_Samples", offset: timedelta) -> list[dict]:
+    """A pool swim's laps with the reps and rests inside each one as laps of their own (see
+    pool_swim): a 600m lap that was 12×50m becomes 50m, rest, 50m, ... When any lap splits,
+    every lap is labelled with its device lap number — "5" — and the pieces of a split one
+    "5.1", "5.2", ... with "rest" between them, so they still match Garmin Connect's laps."""
+    if not pool_length_m:
+        return raw_laps
+    lengths = [
+        pool_swim.Length(m.get_value("start_time").replace(tzinfo=None), m.get_value("total_elapsed_time") or 0.0, m.get_value("length_type") != "idle")
+        for m in fitfile.get_messages("length")
+        if m.get_value("start_time") is not None
+    ]
+    out, split_any = [], False
+    for number, raw in enumerate(raw_laps, start=1):
+        start = raw["utc_start"].replace(tzinfo=None) if raw["utc_start"] else None
+        pieces = None
+        if start is not None and raw["distance_m"]:
+            end = start + timedelta(seconds=raw["duration_s"])
+            own = [length for length in lengths if start - POOL_LENGTH_SLACK <= length.start < end - POOL_LENGTH_SLACK]
+            pieces = pool_swim.split_lap(start, raw["duration_s"], own, pool_length_m)
+        if not pieces:
+            out.append({**raw, "label": str(number)})
+            continue
+        split_any = True
+        rep = 0
+        for piece in pieces:
+            if not piece.rest:
+                rep += 1
+            avg_hr, _ = _averages(samples.between(piece.start, piece.duration_s), None, None)
+            out.append({
+                **raw,
+                "utc_start": piece.start,
+                "start_time_local": (piece.start + offset).isoformat(),
+                "duration_s": piece.duration_s,
+                "distance_m": piece.distance_m,
+                "avg_speed_mps": piece.distance_m / piece.duration_s if piece.distance_m else None,
+                "avg_hr": avg_hr,
+                "avg_power": None,
+                "total_ascent_m": None,
+                "total_descent_m": None,
+                "intensity": "rest" if piece.rest and raw["intensity"] is not None else raw["intensity"],
+                "label": POOL_REST_LABEL if piece.rest else f"{number}.{rep}",
+            })
+    if not split_any:
+        return [{**raw, "label": None} for raw in raw_laps]
+    return out
+
+
+# Lengths are matched to the lap they started in; their start can be a moment before the lap's.
+POOL_LENGTH_SLACK = timedelta(seconds=0.5)
+POOL_REST_LABEL = "rest"
 
 
 def _pool_length_distance_points(fitfile) -> list[tuple[datetime, float]]:

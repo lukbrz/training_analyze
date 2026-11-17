@@ -29,7 +29,7 @@ import storage
 import tpv
 import training_load as tl
 import workouts
-from models import ActivitySummary, Route
+from models import ActivitySummary, Lap, Route
 
 Progress = Callable[[str], None]
 
@@ -350,7 +350,7 @@ def sync_is_stale(max_age_minutes: int = SYNC_ON_ACCESS_MINUTES) -> bool:
 
 # The code a reprocess re-runs: when any of it changes (an app update), stored activities
 # are stale until reprocessed.
-REPROCESS_SOURCES = ("fit_parser.py", "dedupe.py", "models.py", "routes.py", "services.py")
+REPROCESS_SOURCES = ("fit_parser.py", "pool_swim.py", "dedupe.py", "models.py", "routes.py", "services.py")
 
 
 def parser_fingerprint() -> str:
@@ -996,6 +996,27 @@ def _fetch_history_stats(client, activities: list[ActivitySummary], progress: Pr
     storage.save_activity_stats(fetched_until or date.today().isoformat(), stats)
 
 
+def carry_marks(old_laps: list[Lap], new_laps: list[Lap]) -> None:
+    """Mark the new laps that cover what a marked old lap did. Matched by time, not lap
+    number: a newer parser can split a lap (a pool swim's reps and rests), which renumbers
+    every lap after it — each piece of a marked lap but its rests stays marked."""
+    marked = []
+    for lap in old_laps:
+        if lap.is_interval and lap.start_time_local:
+            start = datetime.fromisoformat(lap.start_time_local)
+            marked.append((start, start + timedelta(seconds=lap.duration_s)))
+    for lap in new_laps:
+        if not lap.start_time_local or (lap.distance_m == 0 and lap.label == fit_parser.POOL_REST_LABEL):
+            continue
+        start = datetime.fromisoformat(lap.start_time_local)
+        end = start + timedelta(seconds=lap.duration_s)
+        # Most of it inside a marked lap (lap starts are whole seconds, durations not, so
+        # neighbours overlap by a fraction of a second).
+        inside = sum(max((min(end, e) - max(start, b)).total_seconds(), 0.0) for b, e in marked)
+        if inside > max(lap.duration_s, 1.0) / 2:
+            lap.is_interval = True
+
+
 def reprocess_activities(progress: Progress = lambda _: None) -> str:
     """Re-parse every downloaded FIT file with the current parser (no network), keeping
     interval marks made by hand, and return a summary message. One job at a time."""
@@ -1029,14 +1050,10 @@ def _reprocess_activities(progress: Progress) -> str:
             continue
 
         old_laps = storage.load_laps(activity.activity_id)
-        old_marks = {lap.lap_index: lap.is_interval for lap in old_laps}
-        if len(old_laps) > 1 and all(old_marks.values()):
-            # Every lap marked is the old parser stamping all 'active' laps of an
-            # unstructured activity as intervals, not marks anyone made by hand.
-            old_marks = {}
-        for lap in new_laps:
-            if old_marks.get(lap.lap_index):
-                lap.is_interval = True
+        if not (len(old_laps) > 1 and all(lap.is_interval for lap in old_laps)):
+            # (Every lap marked is the old parser stamping all 'active' laps of an
+            # unstructured activity as intervals, not marks anyone made by hand.)
+            carry_marks(old_laps, new_laps)
 
         new_summary.route_id = assign_route(
             activity.activity_id, fit_bytes, new_summary.sport, routes_list
