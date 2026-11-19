@@ -446,14 +446,14 @@ class LapsPage(Page):
         self.bind("b", "Route leaderboard", self.leaderboard)
         self.bind("e", "Rename route", self.rename_route)
         self.bind("g", "Map", self.open_map)
-        self.bind("y", "Copy table", lambda: copy_text(self, table_as_tsv(self.table), f"{self.table.rowCount()} laps"))
+        self.bind("y", "Copy table", lambda: copy_text(self, self.session.copy_tsv(), f"{self.table.rowCount()} laps"))
         attach_context_menu(self.table, lambda row: display.lap_menu(self.session.row(row)), {
             "toggle_interval": self.toggle_interval, "split_intervals": self.split_intervals,
             "toggle_filter": self.toggle_filter, "map": self.open_map, "compare": self.compare,
             "phase_metrics": self.histograms, "physical_laps": self.physical_laps,
             "zones": lambda: self.window_.push(ZonesPage(self.window_, activity, client)),
             "leaderboard": self.leaderboard, "rename_route": self.rename_route,
-            "copy": lambda: copy_text(self, table_as_tsv(self.table), f"{self.table.rowCount()} laps"),
+            "copy": lambda: copy_text(self, self.session.copy_tsv(), f"{self.table.rowCount()} laps"),
         })
         self._rebuild()
         # First open of a long activity parses its FIT file (seconds): load off the UI thread,

@@ -804,7 +804,12 @@ def refresh_tpv_catalogue(progress: Progress = lambda _: None, force: bool = Fal
             storage.save_tpv_routes(data)
         except Exception:  # optional: loops of uncatalogued routes are inferred anyway
             pass
-    return data.get("routes") or []
+    return (data.get("routes") or []) + storage.load_tpv_custom_routes()
+
+
+def tpv_catalogue() -> list[dict]:
+    """TPV's own routes (as last fetched) and the custom ones imported from GPX files."""
+    return (storage.load_tpv_routes().get("routes") or []) + storage.load_tpv_custom_routes()
 
 
 def tpv_recording(activity: ActivitySummary) -> tuple[str, str] | None:
@@ -853,7 +858,7 @@ def tpv_loops(activity: ActivitySummary) -> TpvLoops | None:
         return None
     recording_id, title = recording
     name = tpv.route_name(title)
-    route = tpv.find_route(name, storage.load_tpv_routes().get("routes") or [])
+    route = tpv.find_route(name, tpv_catalogue())
     result = tpv.route_loops(storage.load_laps(recording_id), route)
     if result is None:
         return None
@@ -903,7 +908,7 @@ def route_regions(activities: list[ActivitySummary], routes_list: list[Route]) -
     merged: dict[str, list[str]] = {}
     for secondary, primary in storage.load_merge_ledger().items():
         merged.setdefault(primary, []).append(secondary)
-    catalogue = storage.load_tpv_routes().get("routes") or []
+    catalogue = tpv_catalogue()
     changed = False
     votes: dict[str, dict[str, int]] = {}
     for a in activities:
@@ -967,7 +972,8 @@ def _route_merged_rides(activities: list[ActivitySummary], routes_list: list[Rou
 
 
 def name_tpv_routes(activities: list[ActivitySummary], routes_list: list[Route]) -> None:
-    """Name still-default routes ("Route 12") after the TPV route ridden on them."""
+    """Name still-default routes ("Route 12") after the TPV route ridden on them, then join
+    routes that turned out to be the same TPV course (see _join_tpv_routes)."""
     by_id = {r.route_id: r for r in routes_list}
     changed = False
     for a in activities:
@@ -977,10 +983,34 @@ def name_tpv_routes(activities: list[ActivitySummary], routes_list: list[Route])
         recording = tpv_recording(a)
         name = tpv.route_name(recording[1]) if recording else None
         if name:
-            route.name = f"{name} (TPV)"
+            route.name = f"{name}{TPV_ROUTE_SUFFIX}"
             changed = True
-    if changed:
+    if _join_tpv_routes(activities, routes_list) or changed:
         storage.save_routes(routes_list)
+
+
+def _join_tpv_routes(activities: list[ActivitySummary], routes_list: list[Route]) -> bool:
+    """One route per TPV course. A ride's GPS outline can miss the course's saved one (a
+    longer lead-in or way back shifts it), which gives the same course a second route —
+    named the same once its TPV title is read, but with its own leaderboard. Each such
+    route's rides move to the first route of that name, and the extra route goes."""
+    first: dict[tuple[str, str], Route] = {}
+    joined = False
+    for route in list(routes_list):
+        if not route.name.endswith(TPV_ROUTE_SUFFIX):
+            continue
+        keep = first.setdefault((route.sport, route.name), route)
+        if keep is route:
+            continue
+        for a in activities:
+            if a.route_id == route.route_id:
+                a.route_id = keep.route_id
+        routes_list.remove(route)
+        joined = True
+    return joined
+
+
+TPV_ROUTE_SUFFIX = " (TPV)"
 
 
 def _fetch_history_stats(client, activities: list[ActivitySummary], progress: Progress) -> None:
@@ -1034,8 +1064,11 @@ def _reprocess_activities(progress: Progress) -> str:
 
     reprocessed = 0
     skipped = 0
-    for i, activity in enumerate(activities, start=1):
-        progress(f"Reprocessing {activity.name} ({i}/{len(activities)})...")
+    # Newest first: recent training is what's looked at, so it's ready long before the
+    # history is (each activity is saved as soon as it's done).
+    newest_first = sorted(activities, key=lambda a: a.start_time_local, reverse=True)
+    for i, activity in enumerate(newest_first, start=1):
+        progress(f"Reprocessing {activity.name}, {activity.start_time_local[:10]} ({i}/{len(activities)})...")
         if not storage.has_fit(activity.activity_id):
             skipped += 1
             continue

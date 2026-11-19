@@ -27,10 +27,16 @@ COMPLETE_LOOP_SHARE = 0.97
 
 
 def route_name(title: str | None) -> str | None:
-    """The TPV route of a Garmin activity title, or None for a title that isn't TPV's."""
+    """The TPV route of a Garmin activity title, or None for a title that isn't TPV's — or
+    names a workout instead ("TrainingPeaks Virtual - Workout: <name>", ridden in workout
+    mode: the route isn't in the title)."""
     if title and title.startswith(TITLE_PREFIX):
-        return title[len(TITLE_PREFIX):].strip() or None
+        name = title[len(TITLE_PREFIX):].strip()
+        return None if name.startswith(WORKOUT_PREFIX) else name or None
     return None
+
+
+WORKOUT_PREFIX = "Workout:"
 
 
 def is_tpv_title(title: str | None) -> bool:
@@ -130,7 +136,7 @@ def route_by_laps(laps: list[Lap], catalogue: list[dict]) -> dict | None:
     share their lap distance)."""
     found = [
         r for r in catalogue
-        if not r.get("point_to_point") and r.get("lap_m")
+        if not r.get("point_to_point") and r.get("lap_m") and not r.get("custom")  # (those go by GPS: gpx_routes)
         and any(abs(lap.distance_m - r["lap_m"]) <= r["lap_m"] * NAMING_TOLERANCE for lap in laps)
     ]
     return found[0] if len(found) == 1 else None
@@ -159,7 +165,10 @@ def route_loops(laps: list[Lap], route: dict | None) -> tuple[list[Lap], float] 
     loops: "1".."N" for laps of the loop distance (the catalogue's, else the one its laps
     repeat), "in" before the first, "out" after the last, "other" between. (laps, loop
     distance), or None when no loop distance is known."""
-    loop_m = (route or {}).get("lap_m") or _infer_loop_m(laps)
+    # A custom route's loop is the GPX's measured length, which can be a percent or two off
+    # TPV's own distance for it — the repeating lap distance, when there is one, is exact.
+    custom = (route or {}).get("custom")
+    loop_m = (_infer_loop_m(laps) or route["lap_m"]) if custom else (route or {}).get("lap_m") or _infer_loop_m(laps)
     if not loop_m or (route or {}).get("point_to_point"):
         return None
     out = [Lap(**{**lap.__dict__}) for lap in laps]

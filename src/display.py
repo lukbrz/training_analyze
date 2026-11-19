@@ -805,7 +805,7 @@ class MenuItem:
 MAIN_OPTIONS_PROMPT = "Options:"
 MAIN_OPTIONS = (
     ("sync_history", "Sync full history — every activity on Garmin Connect, not just new ones"),
-    ("import_tpv", "Import TPV files — TrainingPeaks Virtual recordings from the import folder"),
+    ("import_tpv", "Import TPV files — TrainingPeaks Virtual recordings and custom-route GPX files from the import folder"),
 )
 
 

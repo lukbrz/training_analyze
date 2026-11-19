@@ -239,9 +239,10 @@ def main_page() -> None:
                 "Add TrainingPeaks Virtual recordings that never came through Garmin Connect "
                 "(deleted there as duplicates) to the rides they were recorded beside.\n\n"
                 "Upload TrainingPeaks' workout files export (.zip) or TPV's .fit / .fit.gz files, "
+                "and the .gpx of any custom route you rode in TPV (it names the rides on it), "
                 f"or put them in {storage.IMPORT_DIR} — then Import."
             )).classes("ta-pre")
-            ui.upload(on_upload=save, multiple=True, auto_upload=True).props('accept=".zip,.fit,.gz" flat bordered').classes("w-full")
+            ui.upload(on_upload=save, multiple=True, auto_upload=True).props('accept=".zip,.fit,.gz,.gpx" flat bordered').classes("w-full")
             files = ui.label("").classes("ta-status")
             with ui.row().classes("gap-2 justify-end w-full"):
                 ui.button("Cancel", on_click=lambda: dialog.submit(False)).props("outline")
@@ -691,13 +692,13 @@ def laps_page(activity_id: str) -> None:
     frame.bind("g", "Map", draw_map)
     for key, text, attr in MAP_MODES:
         frame.keys[key] = lambda a=attr: draw_map(a) if tabs.value in (map_tab, "Map (g)") else None
-    frame.bind("y", "Copy table", lambda: copy(display.tsv(session.columns, [r.values for r in state["rows"]]), f"{len(state['rows'])} laps"))
+    frame.bind("y", "Copy table", lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"))
     row_context_menu(table, lambda row: display.lap_menu(session.row(row)), {
         "toggle_interval": toggle_interval, "split_intervals": split_intervals, "toggle_filter": toggle_filter,
         "map": draw_map, "compare": draw_compare, "phase_metrics": show_phases, "physical_laps": physical_laps,
         "zones": show_zones,
         "leaderboard": lambda: open_leaderboard(), "rename_route": rename_route,
-        "copy": lambda: copy(display.tsv(session.columns, [r.values for r in state["rows"]]), f"{len(state['rows'])} laps"),
+        "copy": lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"),
     })
     on_row_change(table, lambda row: set_selected(side_map, session.lap_coords(session.row_lap(row))))
     rebuild(0)

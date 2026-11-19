@@ -37,6 +37,7 @@ EXERCISE_SETS_DIR = DATA_DIR / "exercise_sets"
 ATHLETE_PATH = DATA_DIR / "athlete.json"
 RECORDING_NAMES_PATH = DATA_DIR / "recording_names.json"
 TPV_ROUTES_PATH = DATA_DIR / "tpv_routes.json"
+TPV_CUSTOM_ROUTES_PATH = DATA_DIR / "tpv_custom_routes.json"
 PHYSICAL_LAPS_DIR = DATA_DIR / "physical_laps"
 ACTIVITY_REGIONS_PATH = DATA_DIR / "activity_regions.json"
 TILE_CACHE_DIR = DATA_DIR / "tile_cache"
@@ -309,6 +310,15 @@ def load_tpv_routes(path: Path = TPV_ROUTES_PATH) -> dict:
 
 def save_tpv_routes(data: dict, path: Path = TPV_ROUTES_PATH) -> None:
     _write_json(path, data)
+
+
+def load_tpv_custom_routes(path: Path = TPV_CUSTOM_ROUTES_PATH) -> list[dict]:
+    """Custom TPV routes imported from GPX files (gpx_routes.catalogue_entry)."""
+    return _read_json(path, [])
+
+
+def save_tpv_custom_routes(routes: list[dict], path: Path = TPV_CUSTOM_ROUTES_PATH) -> None:
+    _write_json(path, routes)
 
 
 def load_server_state(path: Path = SERVER_STATE_PATH) -> dict:

@@ -768,7 +768,7 @@ class LapsScreen(ContextMenuMixin, Screen):
 
     def action_copy(self) -> None:
         table = self.query_one(DataTable)
-        _copy_to_clipboard(self, _table_as_tsv(table), f"{table.row_count} laps")
+        _copy_to_clipboard(self, self.session.copy_tsv(), f"{table.row_count} laps")
 
     def action_phase_metrics(self) -> None:
         try:

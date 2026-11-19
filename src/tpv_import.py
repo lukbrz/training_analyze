@@ -16,6 +16,11 @@ A TPV FIT file doesn't name its route (Garmin's title for it did). The name come
 route its GPS track matches when an earlier ride there was named, else from TPV's catalogue
 when exactly one route has the recording's lap distance, else it stays unnamed ("Route N",
 renamed on the Routes screen like any other).
+
+A custom route (built from a GPX file, e.g. in TrainingPeaks) is ridden on the file's real
+coordinates, so its .gpx in the import folder names it: it joins the route catalogue
+(gpx_routes) and every TPV recording without a route name whose GPS follows its track is
+named after it — after the name TPV itself uses, when a ride there came titled from Garmin.
 """
 
 import gzip
@@ -29,6 +34,7 @@ from pathlib import Path
 import fitparse
 
 import fit_parser
+import gpx_routes
 import services
 import storage
 import tpv
@@ -36,6 +42,7 @@ from models import ActivitySummary, Route
 
 ID_PREFIX = "tpv-"  # imported recordings' activity ids (Garmin's are numbers)
 FIT_SUFFIXES = (".fit", ".fit.gz")
+GPX_SUFFIX = ".gpx"
 MAX_UTC_OFFSET = timedelta(hours=14)
 MATCH_WINDOW = timedelta(minutes=30)  # how far apart TPV and the ride's other recording may start
 MIN_OVERLAP = 0.5  # ...and how much of the shorter one they must share
@@ -50,19 +57,28 @@ class ImportReport:
     present: int = 0  # recordings the ride already has
     averages: int = 0  # TPV-only activities given the average HR / power TPV leaves out
     unreadable: list[str] = field(default_factory=list)
+    routes: list[str] = field(default_factory=list)  # custom routes read from GPX files
+    named: int = 0  # recordings named after a custom route they follow
 
     def message(self) -> str:
-        if not self.files and not self.unreadable:
-            averages = f"; average HR/power worked out for {_count(self.averages, 'TPV ride')}" if self.averages else ""
-            return f"No .zip, .fit or .fit.gz files in {storage.IMPORT_DIR}{averages}"
+        extras = []
+        if self.routes:
+            extras.append(f"custom route{'s' if len(self.routes) > 1 else ''} {', '.join(self.routes)} from GPX")
+        if self.named:
+            extras.append(f"{_count(self.named, 'TPV ride')} named after {'it' if len(self.routes) == 1 else 'a custom route'}")
+        if self.averages:
+            extras.append(f"average HR/power worked out for {_count(self.averages, 'TPV ride')}")
+        if self.unreadable:
+            extras.append(f"{_count(len(self.unreadable), 'file')} unreadable")
+        if not self.files:
+            if self.routes or self.named:
+                return "TPV import: " + ", ".join(extras)
+            return f"No .zip, .fit, .fit.gz or .gpx files in {storage.IMPORT_DIR}" + "".join(f"; {e}" for e in extras)
         parts = [f"TPV import: TPV recording added to {_count(len(self.imported), 'ride')}"]
         if self.added:
             parts.append(f"{_count(len(self.added), 'new activity', 'new activities')} added (no other recording)")
         parts.append(f"{self.present} already there")
-        if self.averages:
-            parts.append(f"average HR/power worked out for {_count(self.averages, 'TPV ride')}")
-        if self.unreadable:
-            parts.append(f"{_count(len(self.unreadable), 'file')} unreadable")
+        parts += extras
         parts.append(f"{_count(self.recordings, 'TPV recording')} in {_count(self.files, 'FIT file')}")
         return ", ".join(parts)
 
@@ -110,6 +126,22 @@ def fit_files(paths: list[Path], report: ImportReport) -> Iterator[tuple[str, by
                 yield path.name, _unpacked(lower, path.read_bytes())
         except (OSError, EOFError, zipfile.BadZipFile, gzip.BadGzipFile):
             report.unreadable.append(path.name)
+
+
+def gpx_files(paths: list[Path], report: ImportReport) -> Iterator[tuple[str, bytes]]:
+    """(name, contents) of every .gpx file in `paths`, zips included."""
+    for path in paths:
+        lower = path.name.lower()
+        try:
+            if lower.endswith(".zip"):
+                with zipfile.ZipFile(path) as archive:
+                    for member in archive.namelist():
+                        if member.lower().endswith(GPX_SUFFIX):
+                            yield member, archive.read(member)
+            elif lower.endswith(GPX_SUFFIX):
+                yield path.name, path.read_bytes()
+        except (OSError, zipfile.BadZipFile):
+            pass  # (fit_files reports the file)
 
 
 def _unpacked(name: str, data: bytes) -> bytes:
@@ -196,6 +228,7 @@ def _import(paths: list[Path], progress: services.Progress) -> ImportReport:
     routes_list = storage.load_routes()
     ledger = storage.load_merge_ledger()
     names = storage.load_recording_names()
+    _add_custom_routes(paths, report, activities, ledger, names, routes_list, progress)
     catalogue = services.refresh_tpv_catalogue(progress)
     rides = [a for a in activities if a.sport == "cycling"]
     utc_starts: dict[str, datetime | None] = {}
@@ -275,9 +308,12 @@ def _import(paths: list[Path], progress: services.Progress) -> ImportReport:
             activities, recompute_existing=False, routes_list=routes_list,
             rebuild={ride_id for _, ride_id, _ in merged}, progress=progress,
         )
+    named = _name_by_custom_routes(activities, ledger, names, routes_list, progress)
+    report.named = len(named)
+    if merged or added or named:
         services.name_tpv_routes(activities, routes_list)
         storage.save_index(last_synced_date, activities)
-        _forget_regions([ride_id for _, ride_id, _ in merged])
+        _forget_regions([ride_id for _, ride_id, _ in merged] + named)
         by_id = {a.activity_id: a for a in activities}
         routes_by_id = {r.route_id: r for r in routes_list}
 
@@ -296,6 +332,91 @@ def _import(paths: list[Path], progress: services.Progress) -> ImportReport:
     if report.averages:
         storage.save_index(last_synced_date, activities)
     return report
+
+
+def _tpv_recordings(activity: ActivitySummary, ledger: dict[str, str], names: dict[str, str]) -> list[str]:
+    """Ids of the activity's TPV recordings (itself, or merged into it) that have a FIT file."""
+    ids = [activity.activity_id] if tpv.is_tpv_title(activity.name) else []
+    ids += [s for s, p in ledger.items() if p == activity.activity_id and tpv.is_tpv_title(names.get(s))]
+    return [i for i in ids if storage.has_fit(i)]
+
+
+def _title(recording_id: str, activity: ActivitySummary, names: dict[str, str]) -> str:
+    return activity.name if recording_id == activity.activity_id else names.get(recording_id, "")
+
+
+def _near(route: Route | None, points: list[tuple[float, float]]) -> bool:
+    """Cheap pre-check before loading a ride's GPS: its route passes within a few km."""
+    if route is None or not route.signature.points:
+        return False
+    sample = points[:: max(1, len(points) // 50)]
+    return any(gpx_routes.distance_m(tuple(a), b) <= NEAR_M for a in route.signature.points for b in sample)
+
+
+NEAR_M = 3000.0
+
+
+def _riders(entry: dict, activities: list[ActivitySummary], ledger: dict[str, str], names: dict[str, str],
+            routes_list: list[Route]) -> list[tuple[ActivitySummary, str]]:
+    """(activity, TPV recording id) of every TPV recording whose GPS follows the route."""
+    points = [tuple(p) for p in entry["points"]]
+    routes_by_id = {r.route_id: r for r in routes_list}
+    out = []
+    for activity in activities:
+        if activity.sport != "cycling" or not _near(routes_by_id.get(activity.route_id), points):
+            continue
+        for recording_id in _tpv_recordings(activity, ledger, names):
+            track = [(r.lat, r.lon) for r in fit_parser.load_records(recording_id) if r.lat is not None and r.lon is not None]
+            if gpx_routes.follows(track, points):
+                out.append((activity, recording_id))
+    return out
+
+
+def _add_custom_routes(paths: list[Path], report: ImportReport, activities: list[ActivitySummary], ledger: dict[str, str],
+                       names: dict[str, str], routes_list: list[Route], progress: services.Progress) -> None:
+    """Save each GPX file as a custom TPV route. It takes the name TPV gave the rides that
+    follow it (Garmin's titles), when any has one — else the GPX's own."""
+    custom = storage.load_tpv_custom_routes()
+    for file_name, data in gpx_files(paths, report):
+        progress(f"Reading the route in {file_name}...")
+        try:
+            name, points = gpx_routes.parse(data, file_name)
+        except gpx_routes.GpxError:
+            report.unreadable.append(file_name)
+            continue
+        entry = gpx_routes.catalogue_entry(name, points, Path(file_name).name)
+        titled = [tpv.route_name(_title(rid, a, names)) for a, rid in _riders(entry, activities, ledger, names, routes_list)]
+        titled = [t for t in titled if t]
+        if titled:
+            entry = gpx_routes.catalogue_entry(max(set(titled), key=titled.count), points, Path(file_name).name)
+        custom = [c for c in custom if c["name"].casefold() != entry["name"].casefold() and c.get("file") != entry.get("file")]
+        custom.append(entry)
+        report.routes.append(entry["name"])
+    if report.routes:
+        storage.save_tpv_custom_routes(custom)
+
+
+def _name_by_custom_routes(activities: list[ActivitySummary], ledger: dict[str, str], names: dict[str, str],
+                           routes_list: list[Route], progress: services.Progress) -> list[str]:
+    """Name the TPV recordings without a route name that follow a custom route's track
+    after it; returns the ids of the activities they belong to."""
+    unnamed = [a for a in activities if any(
+        not tpv.route_name(_title(rid, a, names)) for rid in _tpv_recordings(a, ledger, names)
+    )]
+    named = []
+    for entry in storage.load_tpv_custom_routes() if unnamed else []:
+        progress(f"Finding rides on {entry['name']}...")
+        for activity, recording_id in _riders(entry, unnamed, ledger, names, routes_list):
+            if tpv.route_name(_title(recording_id, activity, names)):
+                continue
+            title = tpv.title_for(entry["name"])
+            names[recording_id] = title
+            if recording_id == activity.activity_id:
+                activity.name = title
+            named.append(activity.activity_id)
+    if named:
+        storage.save_recording_names(names)
+    return named
 
 
 def _fill_averages(activities: list[ActivitySummary], progress: services.Progress) -> int:

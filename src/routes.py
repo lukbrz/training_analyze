@@ -1,4 +1,5 @@
 import math
+import re
 
 from models import RecordPoint, Route, RouteSignature
 
@@ -98,5 +99,9 @@ def match_or_create(
     if best_route is not None:
         return best_route, False
 
-    new_route = Route(route_id=next_id_fn(), name=f"Route {len(existing_routes) + 1}", sport=sport, signature=signature)
+    # (Numbered past every default name in use: routes can be joined or removed, so the count
+    # alone could repeat one.)
+    numbers = [int(r.name[6:]) for r in existing_routes if re.fullmatch(r"Route \d+", r.name)]
+    number = max([len(existing_routes), *numbers]) + 1
+    new_route = Route(route_id=next_id_fn(), name=f"Route {number}", sport=sport, signature=signature)
     return new_route, True

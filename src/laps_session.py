@@ -68,6 +68,10 @@ MAP_METRICS = {"speed_mps": "Speed / pace", "heart_rate": "Heart rate", "power":
 
 LatLon = tuple[float, float]
 
+# Copied with the laps table but not shown in it: cadence (steps/min on foot, rpm on a bike)
+# and ground contact time.
+COPY_EXTRA_COLUMNS = ("Cadence", "GCT ms")
+
 
 @dataclass
 class MapLayers:
@@ -210,6 +214,26 @@ class LapsSession:
         if self.tpv is not None and laps is self.tpv.laps:
             note = f"{self.tpv.route or 'TPV route'} · {note} (TPV laps)"
         return note
+
+    def copy_tsv(self) -> str:
+        """The table as shown (last rows() call) for "copy table", plus columns kept off the
+        screen for room: each row's cadence and, on foot, ground contact time — over its
+        moving time, from the records. Without records the columns stay empty."""
+        try:
+            records = self.ensure_records()
+        except LapsError:
+            records = []
+        rows = []
+        for row in self._rows:
+            extra = ("", "")
+            if row.lap is not None and records:
+                sport = row.lap.sport or self.activity.sport
+                stretch = fit_parser.lap_record_slice(records, row.lap, self.utc_offset)
+                if len(stretch) > 1:
+                    stats = metrics.segment_stats(stretch, foot=sport in fit_parser.FOOT_SPORTS)
+                    extra = tuple(f"{stats[key]:.0f}" if stats.get(key) else "" for key in ("cadence", "ground_contact_ms"))
+            rows.append((*row.values, *extra))
+        return display.tsv((*self.columns, *COPY_EXTRA_COLUMNS), rows)
 
     def row(self, row_index: int) -> LapRow | None:
         """A displayed row (as of the last rows() call); None when out of range."""
