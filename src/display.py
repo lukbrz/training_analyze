@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 import fit_parser
+import notes
 import services
 import settings
 import training_load
@@ -401,7 +402,7 @@ def week_item_cells(item: training_load.WeekItem, today: date) -> tuple[tuple[st
         item.day.strftime("%d.%m"),
         status,
         item.sport,
-        week_item_title(item),
+        week_item_title(item) + notes.marker(notes.item_note(item)),
         format_duration(item.duration_s) if item.duration_s else "–",
         format_lap_distance(item.sport, item.distance_m) if item.distance_m else "–",
         str(round_tss(item.tss)),
@@ -806,7 +807,10 @@ MAIN_OPTIONS_PROMPT = "Options:"
 MAIN_OPTIONS = (
     ("sync_history", "Sync full history — every activity on Garmin Connect, not just new ones"),
     ("import_tpv", "Import TPV files — TrainingPeaks Virtual recordings and custom-route GPX files from the import folder"),
+    ("pull_server", "Pull data from the server — make this computer a test copy of the server's data"),
 )
+# Options the web app leaves out: it is the server.
+DESKTOP_ONLY_OPTIONS = {"pull_server"}
 
 
 def activity_menu(activity: ActivitySummary) -> list[MenuItem]:
@@ -831,6 +835,7 @@ def lap_menu(row) -> list[MenuItem]:
         MenuItem("physical_laps", "Re-detect loops", "p"),
         MenuItem("leaderboard", "Route leaderboard", "b"),
         MenuItem("rename_route", "Rename route…", "e"),
+        MenuItem("note", "Note for the coach…", "n"),
         MenuItem("zones", "HR & power zones", "z"),
         MenuItem("copy", "Copy table", "y"),
     ]
@@ -846,6 +851,7 @@ def week_menu(item: training_load.WeekItem | None) -> list[MenuItem]:
         MenuItem("move", "Move workout…", "m", plan),
         MenuItem("cancel", "Cancel workout…", "x", plan),
         MenuItem("link", "Unlink plan and activity" if done_planned else "Link with…", "l", done_planned or linkable),
+        MenuItem("note", "Note for the coach…", "n", item is not None and notes.item_key(item) is not None),
         MenuItem("export", "Export weeks…", "e"),
         MenuItem("copy", "Copy table", "y"),
     ]

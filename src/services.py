@@ -74,6 +74,15 @@ def exclusive_job(what: str):
 
 _THREAD_LOCK = threading.Lock()  # Windows has no fcntl: a lock for this process only
 
+
+def running_job() -> str | None:
+    """What job holds the lock right now (see exclusive_job), or None."""
+    try:
+        with exclusive_job("(checking)"):
+            return None
+    except Busy as e:
+        return str(e).split(" is running")[0]
+
 INITIAL_SYNC_DAYS = 365
 # Where a full-history sync starts looking (Garmin Connect launched in 2007-08).
 FULL_HISTORY_START = "2005-01-01"

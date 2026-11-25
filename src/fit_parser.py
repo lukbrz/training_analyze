@@ -827,7 +827,7 @@ def split_by_distance(
     return [_bucket_to_lap(segment, i, offset) for i, segment in enumerate(segments, start=1)]
 
 
-def split_by_time(records: list[RecordPoint], seconds: float, offset: timedelta) -> list[Lap]:
+def split_by_time(records: list[RecordPoint], seconds: float, offset: timedelta, min_tail_fraction: float = 0.05) -> list[Lap]:
     segments: list[list[RecordPoint]] = []
     bucket: list[RecordPoint] = []
     bucket_start_time = None
@@ -846,7 +846,7 @@ def split_by_time(records: list[RecordPoint], seconds: float, offset: timedelta)
     if len(bucket) > 1:
         segments.append(bucket)
 
-    _fold_negligible_tail(segments, min_tail=max(1.0, seconds * 0.05), by="time")
+    _fold_negligible_tail(segments, min_tail=max(1.0, seconds * min_tail_fraction), by="time")
 
     return [_bucket_to_lap(segment, i, offset) for i, segment in enumerate(segments, start=1)]
 

@@ -30,14 +30,16 @@ os.environ.setdefault(
 )
 
 from fastapi import Request  # noqa: E402 (after the storage path is set)
-from fastapi.responses import RedirectResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 
 from nicegui import app, background_tasks, run, ui  # noqa: E402
 
 import applog
 import compare
+import data_mirror
 import display
+import notes
 import fit_parser
 import garmin_client
 import leaderboard
@@ -256,7 +258,7 @@ def main_page() -> None:
         actions = {"sync_history": sync_history, "import_tpv": import_tpv}
         with ui.dialog() as dialog, ui.card().classes("ta-card p-6 gap-2"):
             ui.label(display.MAIN_OPTIONS_PROMPT).classes("font-semibold")
-            for key, text in display.MAIN_OPTIONS:
+            for key, text in [(k, t) for k, t in display.MAIN_OPTIONS if k not in display.DESKTOP_ONLY_OPTIONS]:
                 ui.button(text, on_click=lambda key=key: dialog.submit(key)).props("flat no-caps align=left").classes("w-full")
             ui.button("Cancel", on_click=lambda: dialog.submit(None)).props("outline")
         chosen = await dialog
@@ -313,6 +315,9 @@ def settings_page() -> None:
             elif field.kind == "choice":
                 ui.label(field.label).classes("font-semibold mt-2")
                 inputs[field.key] = ui.select(dict(field.options), value=values[field.key]).classes("w-48").props("dense outlined")
+            elif field.kind == "split":
+                ui.label(field.label).classes("font-semibold mt-2")
+                inputs[field.key] = ui.input(value=values[field.key], placeholder="none").classes("w-48").props("dense outlined")
             else:
                 ui.label(field.label).classes("font-semibold mt-2")
                 with ui.row().classes("gap-2"):
@@ -325,8 +330,15 @@ def settings_page() -> None:
         new = {}
         for field in settings.FIELDS:
             widget = inputs[field.key]
-            new[field.key] = widget.value if field.kind in ("bool", "choice") else [s for s, box in widget.items() if box.value]
-        settings.save(new)
+            if field.kind == "split":
+                new[field.key] = (widget.value or "").strip()
+            else:
+                new[field.key] = widget.value if field.kind in ("bool", "choice") else [s for s, box in widget.items() if box.value]
+        try:
+            settings.save(new)
+        except ValueError as e:
+            notify(str(e), "warning")
+            return
         notify(f"Settings saved to {storage.SETTINGS_PATH}")
         ui.navigate.back()
 
@@ -344,6 +356,20 @@ LAP_ROW_STYLE = (
     f" : params.data._kind === 'header' ? {{fontWeight: 700, color: '{COLORS['accent']}', background: '{COLORS['surface2']}'}} : {{}}"
 )
 MAP_MODES = [(str(key), text, metric) for key, (metric, text) in enumerate(MAP_METRICS.items(), start=1)]
+
+
+async def edit_note_dialog(title: str, text: str) -> str | None:
+    """A note editor (notes.py): the new text, or None when cancelled."""
+    with ui.dialog() as dialog, ui.card().classes("ta-card p-6 gap-3").style("width: 560px; max-width: 94vw"):
+        ui.label(title).classes("text-lg font-semibold")
+        ui.label(notes.EDIT_PROMPT).classes("ta-status")
+        box = ui.textarea(value=text).classes("w-full").props("autofocus autogrow outlined")
+        with ui.row().classes("gap-2 justify-end w-full"):
+            ui.button("Cancel", on_click=lambda: dialog.submit(None)).props("outline")
+            ui.button("Save", on_click=lambda: dialog.submit(box.value or ""))
+    result = await dialog
+    dialog.delete()
+    return result
 
 
 @ui.page("/activity/{activity_id}")
@@ -394,7 +420,21 @@ def laps_page(activity_id: str) -> None:
         show_route()
         notify(f"Route renamed to {renamed.name}")
 
+    note_label = ui.label("").classes("ta-status").style("white-space: pre-wrap")
+
+    def show_note() -> None:
+        note = session.note()
+        note_label.set_text(f"Note: {note}" if note else "")
+        note_label.set_visibility(bool(note))
+
+    async def edit_note() -> None:
+        text = await edit_note_dialog("Note for the coach", session.note())
+        if text is not None:
+            notify(session.save_note(text))
+            show_note()
+
     show_route()
+    show_note()
     stat_tiles(display.activity_stats(activity))
     metrics_area = ui.column().classes("w-full")  # filled once the record stream is loaded
     if session.multisport:
@@ -518,6 +558,7 @@ def laps_page(activity_id: str) -> None:
                 with metrics_area:
                     stat_tiles(extra)
         if not session.auto_detect:
+            rebuild(await selected_row(table))  # (the CLIMBS section, found with the records)
             return
         try:
             with applog.timed(f"{what}: loop detection", page_log):
@@ -680,6 +721,7 @@ def laps_page(activity_id: str) -> None:
     frame.bind("t", "Strength sets", show_sets)
     frame.bind("b", "Route leaderboard", lambda: open_leaderboard())
     frame.bind("e", "Rename route", rename_route)
+    frame.bind("n", "Note for coach", edit_note)
     if sets_tab is not None:  # clicking the tab loads it too, not only the t key
         tabs.on_value_change(lambda e: show_sets() if e.value in (sets_tab, "Sets (t)") and not state.get("sets_loaded") else None)
     frame.bind("c", "Compare intervals", draw_compare)
@@ -697,7 +739,7 @@ def laps_page(activity_id: str) -> None:
         "toggle_interval": toggle_interval, "split_intervals": split_intervals, "toggle_filter": toggle_filter,
         "map": draw_map, "compare": draw_compare, "phase_metrics": show_phases, "physical_laps": physical_laps,
         "zones": show_zones,
-        "leaderboard": lambda: open_leaderboard(), "rename_route": rename_route,
+        "leaderboard": lambda: open_leaderboard(), "rename_route": rename_route, "note": edit_note,
         "copy": lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"),
     })
     on_row_change(table, lambda row: set_selected(side_map, session.lap_coords(session.row_lap(row))))
@@ -1258,7 +1300,24 @@ def calendar_page() -> None:
     frame.bind("r", "Refresh from Garmin", refresh)
     frame.bind("m", "Move workout", unless_dialog(move_workout))
     frame.bind("x", "Cancel workout", unless_dialog(cancel_workout))
+    async def edit_note() -> None:
+        item = await selected_item()
+        key = notes.item_key(item) if item else None
+        if key is None:
+            notify("Pick an activity or a planned workout", "warning")
+            return
+        state["dialog"] = True
+        try:
+            text = await edit_note_dialog(display.week_item_title(item), notes.get(key))
+        finally:
+            state["dialog"] = False
+        if text is not None:
+            notes.save(key, text)
+            notify("Note saved — it goes into the training export" if text.strip() else "Note deleted")
+            load(await selected_row(table))
+
     frame.bind("l", "Link/unlink plan", unless_dialog(link))
+    frame.bind("n", "Note for coach", unless_dialog(edit_note))
     frame.bind("e", "Export weeks", unless_dialog(export))
 
     async def open_activity() -> None:
@@ -1274,7 +1333,7 @@ def calendar_page() -> None:
 
     row_context_menu(table, week_menu, {
         "open": open_activity, "move": unless_dialog(move_workout), "cancel": unless_dialog(cancel_workout),
-        "link": unless_dialog(link), "export": unless_dialog(export),
+        "link": unless_dialog(link), "note": unless_dialog(edit_note), "export": unless_dialog(export),
         "copy": lambda: copy(display.week_summary_text(state["view"]) + "\n\n" + display.tsv(
             display.WEEK_COLUMNS, [display.week_item_cells(i, date.today())[0] for i in state["view"].visible_items]), "week"),
     })
@@ -1341,7 +1400,7 @@ class _RequestLog(BaseHTTPMiddleware):
             return await call_next(request)
         start = time.perf_counter()
         response = await call_next(request)
-        level = logging.DEBUG if path in ("/health", "/_ta/timing") else logging.INFO
+        level = logging.DEBUG if path in ("/health", "/_ta/timing") or path == data_mirror.FILE_PATH else logging.INFO
         page_log.log(level, "%s %s -> %s in %s", request.method, path, response.status_code, applog.duration(time.perf_counter() - start))
         return response
 
@@ -1360,11 +1419,13 @@ async def browser_timing(request: Request) -> dict:
 
 
 class _SignInRequired(BaseHTTPMiddleware):
-    """With TA_PASSWORD set, every page but the sign-in page asks for it first."""
+    """With TA_PASSWORD set, every page but the sign-in page asks for it first. (The data
+    endpoints check the password themselves: another computer's app calls them.)"""
 
     async def dispatch(self, request, call_next):
         path = request.url.path
-        if PASSWORD and not path.startswith("/_nicegui") and path not in OPEN_PATHS and not app.storage.user.get("signed_in"):
+        if (PASSWORD and not path.startswith("/_nicegui") and not path.startswith(DATA_PREFIX) and path not in OPEN_PATHS
+                and not app.storage.user.get("signed_in")):
             return RedirectResponse(f"/signin?next={quote(path)}")
         return await call_next(request)
 
@@ -1391,6 +1452,43 @@ def signin_page(next: str = "/") -> None:
 
         password.on("keydown.enter", submit)
         ui.button("Sign in", on_click=submit).classes("w-full")
+
+
+DATA_PREFIX = "/_ta/data/"
+
+
+def _data_access(request: Request) -> Response | None:
+    """None when the request may read the data (data_mirror): its Authorization header has
+    the server password. Without a password set, nobody may — the data stays on this computer."""
+    if not PASSWORD:
+        return PlainTextResponse("Data downloads need TA_PASSWORD set on the server", status_code=403)
+    given = request.headers.get("authorization", "")
+    if not hmac.compare_digest(given.encode(), f"Bearer {PASSWORD}".encode()):
+        return PlainTextResponse("Wrong password", status_code=401)
+    return None
+
+
+@app.get(data_mirror.MANIFEST_PATH)
+async def data_manifest(request: Request):
+    """The data's file list with checksums, for another computer's "Pull data from the server"."""
+    denied = _data_access(request)
+    if denied is not None:
+        await asyncio.sleep(1)  # slows down guessing
+        return denied
+    page_log.info("Data manifest requested by %s", request.client.host if request.client else "?")
+    return JSONResponse(await run.io_bound(data_mirror.manifest))
+
+
+@app.get(data_mirror.FILE_PATH)
+async def data_file(request: Request, path: str):
+    denied = _data_access(request)
+    if denied is not None:
+        await asyncio.sleep(1)
+        return denied
+    target = data_mirror.file_path(path)
+    if target is None:
+        return PlainTextResponse("No such file", status_code=404)
+    return FileResponse(target)
 
 
 @app.get("/health")

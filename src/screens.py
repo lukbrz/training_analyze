@@ -10,11 +10,13 @@ from textual.binding import Binding
 from textual.containers import Horizontal, HorizontalGroup, Vertical
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, OptionList, Select, Static
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, OptionList, Select, Static, TextArea
 from textual_plotext import PlotextPlot
 
 import compare
+import data_mirror
 import display
+import notes
 import fit_parser
 import garmin_client
 import services
@@ -386,6 +388,29 @@ class MainScreen(ContextMenuMixin, Screen):
         self._set_buttons_disabled(True)
         self._reprocess()
 
+    def action_pull_server(self) -> None:
+        link = data_mirror.load_link()
+
+        def got_url(url: str | None) -> None:
+            if url:
+                self.app.push_screen(TextPromptScreen(data_mirror.PASSWORD_PROMPT, link.get("password", ""), password=True),
+                                     lambda password: got_password(url, password))
+
+        def got_password(url: str, password: str | None) -> None:
+            if password is not None:
+                self.app.push_screen(ConfirmScreen(data_mirror.CONFIRM_PROMPT, "Pull data"), lambda yes: yes and start(url, password))
+
+        def start(url: str, password: str) -> None:
+            self._set_buttons_disabled(True)
+            self._pull_server(url, password)
+
+        self.app.push_screen(TextPromptScreen(data_mirror.URL_PROMPT, link.get("url", "")), got_url)
+
+    @work(thread=True)
+    def _pull_server(self, url: str, password: str) -> None:
+        message = data_mirror.pull_message(url, password, progress=lambda m: self.app.call_from_thread(self._set_status, m))
+        self.app.call_from_thread(self._sync_done, message)
+
     def action_import_tpv(self) -> None:
         self._set_buttons_disabled(True)
         self._import_tpv()
@@ -472,16 +497,68 @@ class TextPromptScreen(ModalScreen[str | None]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
 
-    def __init__(self, prompt_text: str, value: str = "") -> None:
+    def __init__(self, prompt_text: str, value: str = "", password: bool = False) -> None:
         super().__init__()
         self.prompt_text = prompt_text
         self.value = value
+        self.password = password
 
     def compose(self) -> ComposeResult:
-        yield Vertical(Static(self.prompt_text), Input(value=self.value, id="prompt_input"), Static("Enter: save · Esc: cancel"), id="prompt_box")
+        yield Vertical(
+            Static(self.prompt_text), Input(value=self.value, password=self.password, id="prompt_input"),
+            Static("Enter: save · Esc: cancel"), id="prompt_box",
+        )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class NoteScreen(ModalScreen[str | None]):
+    """Edits a multi-line note: dismisses with the text on ctrl+s, None on Escape."""
+
+    CSS = """
+    NoteScreen {
+        align: center middle;
+    }
+
+    #note_box {
+        width: 90;
+        max-width: 95%;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    #note_text {
+        height: 10;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", priority=True),
+        Binding("ctrl+s", "save", "Save", priority=True),
+    ]
+
+    def __init__(self, title: str, value: str = "") -> None:
+        super().__init__()
+        self.title_text = title
+        self.value = value
+
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Static(self.title_text), Static(notes.EDIT_PROMPT, classes="hint"),
+            TextArea(self.value, id="note_text"), Static("ctrl+s: save · Esc: cancel"), id="note_box",
+        )
+
+    def on_mount(self) -> None:
+        self.query_one(TextArea).focus()
+
+    def action_save(self) -> None:
+        self.dismiss(self.query_one(TextArea).text)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -495,7 +572,7 @@ class LapsScreen(ContextMenuMixin, Screen):
         "toggle_interval": "toggle_interval", "split_intervals": "split_intervals",
         "toggle_filter": "toggle_interval_filter", "compare": "compare", "phase_metrics": "phase_metrics",
         "physical_laps": "physical_laps", "zones": "zones", "copy": "copy", "leaderboard": "leaderboard",
-        "rename_route": "rename_route",
+        "rename_route": "rename_route", "note": "note",
     }
 
     CSS = """
@@ -534,6 +611,7 @@ class LapsScreen(ContextMenuMixin, Screen):
         Binding("t", "strength_sets", "Strength sets"),
         Binding("b", "leaderboard", "Route leaderboard"),
         Binding("e", "rename_route", "Rename route"),
+        Binding("n", "note", "Note for coach"),
         Binding("y", "copy", "Copy table"),
     ]
 
@@ -587,6 +665,7 @@ class LapsScreen(ContextMenuMixin, Screen):
             return
         self.app.call_from_thread(self._track_loaded, layers)
         if not self.session.auto_detect:
+            self.app.call_from_thread(self._rebuild_table)  # (the CLIMBS section, found with the records)
             return
         # Then fill the PHYSICAL section (seconds again on a long ride).
         laps = self.session.detect_physical_laps()
@@ -598,7 +677,20 @@ class LapsScreen(ContextMenuMixin, Screen):
         if self.session.records is not None:
             extra = display.activity_metrics_text(self.session.advanced_metrics(), self.session.pause_stat())
             if extra:
-                self.query_one("#activity_summary", Static).update(f"{self.session.summary_text()}\n{extra}")
+                self.summary_extra = extra
+                self._update_summary()
+
+    def _update_summary(self) -> None:
+        extra = getattr(self, "summary_extra", "")
+        self.query_one("#activity_summary", Static).update(self.session.summary_text() + (f"\n{extra}" if extra else ""))
+
+    def action_note(self) -> None:
+        def saved(text: str | None) -> None:
+            if text is not None:
+                self.notify(self.session.save_note(text))
+                self._update_summary()
+
+        self.app.push_screen(NoteScreen(f"{self.activity.name} — {self.activity.start_time_local[:16]}", self.session.note()), saved)
 
     def on_resize(self, event) -> None:
         self.query_one("#track_plot", PlotextPlot).display = self.size.width >= self.MIN_WIDTH_FOR_TRACK
@@ -1500,6 +1592,10 @@ class SettingsScreen(Screen[bool]):
     #sports_row {
         height: auto;
     }
+
+    .setting_split {
+        width: 24;
+    }
     """
 
     BINDINGS = [
@@ -1518,6 +1614,9 @@ class SettingsScreen(Screen[bool]):
                 widgets.append(Static(field.label, classes="setting_label"))
                 widgets.append(Select([(label, value) for value, label in field.options], value=values[field.key],
                                       allow_blank=False, id=f"setting_{field.key}"))
+            elif field.kind == "split":
+                widgets.append(Static(field.label, classes="setting_label"))
+                widgets.append(Input(values[field.key], placeholder="none", id=f"setting_{field.key}", classes="setting_split"))
             else:
                 widgets.append(Static(field.label, classes="setting_label"))
                 widgets.append(HorizontalGroup(*(
@@ -1539,6 +1638,8 @@ class SettingsScreen(Screen[bool]):
                 values[field.key] = self.query_one(f"#setting_{field.key}", Checkbox).value
             elif field.kind == "choice":
                 values[field.key] = self.query_one(f"#setting_{field.key}", Select).value
+            elif field.kind == "split":
+                values[field.key] = self.query_one(f"#setting_{field.key}", Input).value.strip()
             else:
                 values[field.key] = [
                     sport for sport in settings.SPORT_GROUPS
@@ -1553,7 +1654,11 @@ class SettingsScreen(Screen[bool]):
             self.action_back()
 
     def action_save(self) -> None:
-        settings.save(self._values())
+        try:
+            settings.save(self._values())
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+            return
         self.notify(f"Settings saved to {storage.SETTINGS_PATH}")
         self.dismiss(True)
 
@@ -1757,7 +1862,7 @@ class TrainingWeekScreen(ContextMenuMixin, Screen):
 
     MENU_ACTIONS = {
         "open": "open_activity", "move": "move_workout", "cancel": "cancel_workout", "link": "link",
-        "export": "export", "copy": "copy",
+        "note": "note", "export": "export", "copy": "copy",
     }
 
     CSS = """
@@ -1790,6 +1895,7 @@ class TrainingWeekScreen(ContextMenuMixin, Screen):
         Binding("m", "move_workout", "Move workout"),
         Binding("x", "cancel_workout", "Cancel workout"),
         Binding("l", "link", "Link/unlink plan"),
+        Binding("n", "note", "Note for coach"),
         Binding("e", "export", "Export weeks"),
         Binding("y", "copy", "Copy table"),
     ]
@@ -1909,6 +2015,21 @@ class TrainingWeekScreen(ContextMenuMixin, Screen):
 
     def context_menu(self) -> list[display.MenuItem]:
         return display.week_menu(self._selected_item())
+
+    def action_note(self) -> None:
+        item = self._selected_item()
+        key = notes.item_key(item) if item else None
+        if key is None:
+            self.notify("Pick an activity or a planned workout", severity="warning")
+            return
+
+        def saved(text: str | None) -> None:
+            if text is not None:
+                notes.save(key, text)
+                self.notify("Note saved — it goes into the training export" if text.strip() else "Note deleted")
+                self._render_view(keep_row=True)
+
+        self.app.push_screen(NoteScreen(display.week_item_title(item), notes.get(key)), saved)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self.action_open_activity()

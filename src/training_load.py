@@ -216,14 +216,19 @@ def _strength_step_s(step: dict) -> float:
     return STRENGTH_REST_S if step_type in ("rest", "recovery") else STRENGTH_LAP_BUTTON_SET_S
 
 
-def _strength_tss(dto: dict) -> PlannedEstimate:
-    """A strength workout: Garmin's own duration estimate when it has one, else the sum of
-    its sets and rests sized by `_strength_step_s`, all at STRENGTH_IF."""
-    seconds = float(dto.get("estimatedDurationInSecs") or 0.0) or sum(
+def strength_duration_s(dto: dict) -> float:
+    """A strength workout's length from its sets and rests, sized by `_strength_step_s`."""
+    return sum(
         _strength_step_s(step) * repeat
         for segment in dto.get("workoutSegments") or []
         for step, repeat in _flatten_steps(segment.get("workoutSteps") or [])
     )
+
+
+def _strength_tss(dto: dict) -> PlannedEstimate:
+    """A strength workout: Garmin's own duration estimate when it has one, else
+    `strength_duration_s`, all at STRENGTH_IF."""
+    seconds = float(dto.get("estimatedDurationInSecs") or 0.0) or strength_duration_s(dto)
     return PlannedEstimate(_tss(seconds, STRENGTH_IF), seconds)
 
 

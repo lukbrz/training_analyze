@@ -13,9 +13,11 @@ page are all thin shells around a LapsSession, so they can't drift apart in beha
 from dataclasses import dataclass
 from datetime import timedelta
 
+import climbs
 import display
 import fit_parser
 import metrics
+import notes
 import services
 import settings
 import storage
@@ -26,8 +28,8 @@ SPLIT_HELP = "Split size: 400 (metres), 1.5km, or a time like 60s, 1m, 1m30s, 1:
 
 # Where a lap comes from, and its prefix when listed among the intervals (device laps keep
 # their plain number).
-DEVICE, SPLIT, PHYSICAL = "device", "split", "physical"
-INTERVAL_LABEL_PREFIX = {DEVICE: "", SPLIT: "S", PHYSICAL: "P"}
+DEVICE, SPLIT, PHYSICAL, CLIMB = "device", "split", "physical", "climb"
+INTERVAL_LABEL_PREFIX = {DEVICE: "", SPLIT: "S", PHYSICAL: "P", CLIMB: ""}  # (climbs' own labels say C1, C2...)
 # Another recording of the same session (merged as a duplicate, see dedupe): its laps are
 # source "device:<its activity id>", prefixed V (a virtual-ride app) or R among intervals.
 OTHER_DEVICE = "device:"
@@ -58,7 +60,7 @@ class LapRow:
     # "header" (section title), "interval" (marked lap), "plain" (unmarked lap) or "phase"
     # (split of an interval)
     kind: str
-    section: str  # "intervals", "laps" or "physical"
+    section: str  # "intervals", "laps", "physical" or "climbs"
     lap: Lap | None = None  # the lap (or phase split) this row shows; None on headers
     source: str | None = None  # DEVICE / SPLIT / PHYSICAL list the lap belongs to
 
@@ -70,7 +72,7 @@ LatLon = tuple[float, float]
 
 # Copied with the laps table but not shown in it: cadence (steps/min on foot, rpm on a bike)
 # and ground contact time.
-COPY_EXTRA_COLUMNS = ("Cadence", "GCT ms")
+COPY_EXTRA_COLUMNS = ("Cadence", "GCT ms", "Grade %", "Max grade %", "VAM m/h", "W/kg")
 
 
 @dataclass
@@ -111,6 +113,11 @@ class LapsSession:
         self.interval_splits: dict[tuple[str, int], list[Lap]] = {}
         self.show_intervals_only = False
         self.records: list[fit_parser.RecordPoint] | None = None
+        # The CLIMBS section, found once the records are loaded (None until then); each climb
+        # lap's Climb and ClimbStats by id(lap). Not for sports without climbs (swims...).
+        self.climbs_kind = climbs.kind(activity.sport)
+        self.climb_laps: list[Lap] | None = None
+        self.climb_info: dict[int, tuple[climbs.Climb, climbs.ClimbStats | None]] = {}
         self.utc_offset: timedelta | None = None
         # Row a front end should move its cursor to after the next rebuild (an operation
         # moved the row it acted on), or None to keep the cursor where it is.
@@ -139,6 +146,8 @@ class LapsSession:
             sources.append((SPLIT, self.split_laps))
         if self.physical_laps:
             sources.append((PHYSICAL, self.physical_laps))
+        if self.climb_laps:
+            sources.append((CLIMB, self.climb_laps))
         return sources
 
     def _marked(self) -> list[tuple[str, Lap]]:
@@ -150,7 +159,16 @@ class LapsSession:
 
     def summary_text(self) -> str:
         device_laps = storage.load_laps(self.activity.activity_id) if self.multisport else []
-        return display.activity_summary_text(self.activity, device_laps)
+        note = self.note()
+        return display.activity_summary_text(self.activity, device_laps) + (f"\nNote: {note}" if note else "")
+
+    def note(self) -> str:
+        """The athlete's note on this session (notes.py) — "" when none."""
+        return notes.get(notes.activity_key(self.activity.activity_id))
+
+    def save_note(self, text: str) -> str:
+        notes.save(notes.activity_key(self.activity.activity_id), text)
+        return "Note saved — it goes into the training export" if text.strip() else "Note deleted"
 
     def interval_summary(self) -> str:
         return display.interval_summary_text(self.marked_laps(), self.activity.sport)
@@ -203,8 +221,36 @@ class LapsSession:
             }[self.physical_status]
             rows.append(self._header("physical", "PHYSICAL", note))
             rows += self._lap_rows("physical", [(PHYSICAL, lap) for lap in self.physical_laps or []], _plain_label)
+            if self.climbs_kind is not None:
+                rows.append(self._header("climbs", "CLIMBS", self._climbs_note()))
+                rows += self._lap_rows("climbs", [(CLIMB, lap) for lap in self.climb_laps or []], _plain_label)
         self._rows = rows
         return rows
+
+    def _climbs_note(self) -> str:
+        if self.climb_laps is None:
+            return "finding..." if self.records is None else "no elevation data"
+        found = [climb for climb, _ in self.climb_info.values()]
+        vams = [stats.vam_m_h for _, stats in self.climb_info.values() if stats and stats.vam_m_h]
+        return climbs.summary(sorted(found, key=lambda c: c.number)) + (f" · best VAM {max(vams):.0f} m/h" if vams else "")
+
+    def _find_climbs(self) -> None:
+        """Fill the CLIMBS section from the loaded records (cheap: one pass over them)."""
+        records = self.records or []
+        found = climbs.find(records, self.activity.sport)
+        foot = self.climbs_kind == "foot"
+        weight = climbs.weight_on(self.activity.start_time_local[:10]) if found else None
+        self.climb_laps, self.climb_info = [], {}
+        for climb in found:
+            part = climbs.stretch(records, climb)
+            if len(part) < 2:
+                continue
+            lap = fit_parser.records_to_lap(part, climb.number, self.utc_offset)
+            lap.label = f"{climb.label} {climb.grade * 100:.0f}%"
+            self.climb_laps.append(lap)
+            self.climb_info[id(lap)] = (climb, climbs.climb_stats(climb, records, weight, foot))
+        if not any(r.altitude_m is not None for r in records):
+            self.climb_laps = None if records else []
 
     def _physical_note(self) -> str:
         laps = self.physical_laps or []
@@ -232,6 +278,8 @@ class LapsSession:
                 if len(stretch) > 1:
                     stats = metrics.segment_stats(stretch, foot=sport in fit_parser.FOOT_SPORTS)
                     extra = tuple(f"{stats[key]:.0f}" if stats.get(key) else "" for key in ("cadence", "ground_contact_ms"))
+            climb, stats = self.climb_info.get(id(row.lap), (None, None)) if row.lap is not None else (None, None)
+            extra += _climb_cells(climb, stats)
             rows.append((*row.values, *extra))
         return display.tsv((*self.columns, *COPY_EXTRA_COLUMNS), rows)
 
@@ -256,6 +304,8 @@ class LapsSession:
                 raise LapsError("FIT file not found for this activity")
             self.records = fit_parser.load_records(self.activity.activity_id)
             self.utc_offset = fit_parser.load_utc_offset(self.activity.activity_id, self.activity.start_time_local)
+            if self.climbs_kind is not None:
+                self._find_climbs()
         if not self.records:
             raise LapsError("No record data in this FIT file")
         return self.records
@@ -380,6 +430,8 @@ class LapsSession:
     def physical_laps_failed(self) -> None:
         """Automatic detection couldn't run (no FIT file or no records)."""
         self.physical_status = "no GPS"
+        if self.climb_laps is None:
+            self.climb_laps = []
 
     def histogram_phases(self) -> list[Lap]:
         """Interval phase-splits when present (the finer view), else the marked intervals,
@@ -440,6 +492,15 @@ class LapsSession:
         if len(marked) < 2:
             raise LapsError("Mark at least 2 intervals to compare")
         return marked, self.ensure_records(), self.utc_offset
+
+
+def _climb_cells(climb: "climbs.Climb | None", stats: "climbs.ClimbStats | None") -> tuple[str, ...]:
+    """A climb's grade, steepest grade, VAM and W/kg for "copy table" (empty for other rows)."""
+    if climb is None:
+        return ("", "", "", "")
+    vam = f"{stats.vam_m_h:.0f}" if stats and stats.vam_m_h else ""
+    wkg = f"{stats.w_per_kg:.2f}" if stats and stats.w_per_kg else ""
+    return (f"{climb.grade * 100:.1f}", f"{climb.max_grade * 100:.1f}", vam, wkg)
 
 
 def _plain_label(source: str, lap: Lap) -> str:

@@ -1,0 +1,33 @@
+{
+  "name": "Dumbbells 20min — legs",
+  "sport": "strength",
+  "description": "Example strength workout: sets end on reps, rests on the lap button.",
+  "steps": [
+    { "type": "warmup", "duration": { "time_s": 120 }, "category": "CARDIO", "exercise": "JUMP_ROPE", "description": "Skipping" },
+    {
+      "repeat": 3,
+      "skip_last_rest": true,
+      "steps": [
+        { "type": "interval", "duration": { "reps": 12 }, "exercise": "GOBLET_SQUAT", "weight_kg": 16 },
+        { "type": "rest", "duration": { "lap_button": true } }
+      ]
+    },
+    { "type": "rest", "duration": { "time_s": 90 } },
+    {
+      "repeat": 3,
+      "steps": [
+        { "type": "interval", "duration": { "reps": 10 }, "exercise": "romanian deadlift", "weight_kg": 13.5, "description": "Slow down" },
+        { "type": "rest", "duration": { "time_s": 60 } }
+      ]
+    },
+    {
+      "repeat": 2,
+      "steps": [
+        { "type": "interval", "duration": { "reps": 8 }, "exercise": "DUMBBELL_BULGARIAN_SPLIT_SQUAT", "weight_kg": 10, "description": "Left" },
+        { "type": "interval", "duration": { "reps": 8 }, "exercise": "DUMBBELL_BULGARIAN_SPLIT_SQUAT", "weight_kg": 10, "description": "Right" },
+        { "type": "rest", "duration": { "lap_button": true } }
+      ]
+    },
+    { "type": "cooldown", "duration": { "lap_button": true }, "description": "Stretch" }
+  ]
+}

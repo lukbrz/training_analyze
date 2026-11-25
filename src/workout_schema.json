@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "training_analyze/workout_schema.json",
   "title": "Structured workout for upload to Garmin Connect",
-  "description": "One structured workout (running, cycling or pool swimming) that training_analyze converts to Garmin Connect's workout format and uploads (optionally scheduling it on a calendar date). Write exactly one workout object per JSON file and save it in the app's workouts/ folder. To deliver a whole week's plan, put one such file per workout (each with its schedule_date, file names starting with the date, e.g. '2026-10-20_Tempo.json') at the root of a single .zip named after the week (e.g. 'week_2026-10-19.zip'); the app unpacks it and can upload the week in one go. Only .json files in the archive are read. Steps run in order; nest a repeat block to repeat a group of steps. Every step needs a duration (time, distance, or until the lap button is pressed) and may have one target (pace, heart rate, power or cadence). Paces are 'm:ss' strings: per kilometre for running, per 100 m for swimming. Do not include any keys that are not defined here.",
+  "description": "One structured workout (running, cycling, pool swimming or strength training) that training_analyze converts to Garmin Connect's workout format and uploads (optionally scheduling it on a calendar date). Write exactly one workout object per JSON file and save it in the app's workouts/ folder. To deliver a whole week's plan, put one such file per workout (each with its schedule_date, file names starting with the date, e.g. '2026-10-20_Tempo.json') at the root of a single .zip named after the week (e.g. 'week_2026-10-19.zip'); the app unpacks it and can upload the week in one go. Only .json files in the archive are read. Steps run in order; nest a repeat block to repeat a group of steps. Every step needs a duration (time, distance, a number of reps, or until the lap button is pressed) and may have one target (pace, heart rate, power or cadence). In a strength workout, each set is an 'interval' step with an 'exercise' from Garmin's exercise list (garmin_exercises.json, next to this schema), a 'reps' duration and optionally 'weight_kg'. Rests between sets are 'rest' steps, ending on time or the lap button. Paces are 'm:ss' strings: per kilometre for running, per 100 m for swimming. Do not include any keys that are not defined here.",
   "type": "object",
   "additionalProperties": false,
   "required": ["name", "sport", "steps"],
@@ -14,8 +14,8 @@
       "description": "Workout name as shown in Garmin Connect and on the watch, e.g. '6x600m @ 3:55'."
     },
     "sport": {
-      "enum": ["running", "cycling", "swimming"],
-      "description": "Sport of the workout. 'swimming' means pool swimming and requires pool_length_m."
+      "enum": ["running", "cycling", "swimming", "strength"],
+      "description": "Sport of the workout. 'swimming' means pool swimming and requires pool_length_m. 'strength' is strength training (gym, dumbbells, bodyweight). Its steps may name an exercise, end on reps and carry a weight. They take no targets and no distance durations."
     },
     "description": {
       "type": "string",
@@ -76,6 +76,10 @@
           "minItems": 1,
           "items": { "$ref": "#/$defs/stepOrRepeat" },
           "description": "Steps performed in each iteration. Repeats may be nested."
+        },
+        "skip_last_rest": {
+          "type": "boolean",
+          "description": "Optional: leave out the final rest step of the last iteration, e.g. 3 x (set + rest) with no rest after the third set. Default false."
         }
       }
     },
@@ -86,7 +90,7 @@
       "properties": {
         "type": {
           "enum": ["warmup", "interval", "recovery", "rest", "cooldown", "other"],
-          "description": "Step kind: 'interval' for work efforts, 'recovery' for active recovery (jog/easy spin), 'rest' for standing/wall rest."
+          "description": "Step kind: 'interval' for work efforts (a set, in strength), 'recovery' for active recovery (jog/easy spin), 'rest' for standing/wall rest (or between sets)."
         },
         "duration": { "$ref": "#/$defs/duration" },
         "target": { "$ref": "#/$defs/target" },
@@ -102,11 +106,27 @@
         "equipment": {
           "enum": ["fins", "kickboard", "paddles", "pull_buoy", "snorkel"],
           "description": "Swimming only: equipment used in this step."
+        },
+        "exercise": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_ ]+$",
+          "description": "Strength only: a Garmin exercise name from garmin_exercises.json, e.g. 'DUMBBELL_BENCH_PRESS' or 'goblet squat' (case, spaces and underscores don't matter). The watch shows it and counts its reps."
+        },
+        "category": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_ ]+$",
+          "description": "Strength only: Garmin exercise category, a top-level key of garmin_exercises.json such as 'BENCH_PRESS' or 'CARDIO'. Needed only when the exercise name is in several categories. It can also be given alone, for a step with no specific exercise."
+        },
+        "weight_kg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 500,
+          "description": "Strength only: planned weight in kg for this set (per dumbbell for dumbbell exercises)."
         }
       }
     },
     "duration": {
-      "description": "How the step ends. Exactly one of time_s, distance_m or lap_button.",
+      "description": "How the step ends. Exactly one of time_s, distance_m, reps (strength only) or lap_button.",
       "oneOf": [
         {
           "type": "object",
@@ -119,6 +139,12 @@
           "additionalProperties": false,
           "required": ["distance_m"],
           "properties": { "distance_m": { "type": "number", "exclusiveMinimum": 0, "description": "Distance in metres." } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reps"],
+          "properties": { "reps": { "type": "integer", "minimum": 1, "maximum": 999, "description": "Strength only: the set ends after this many reps." } }
         },
         {
           "type": "object",

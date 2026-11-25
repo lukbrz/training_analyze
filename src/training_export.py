@@ -14,16 +14,19 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+import climbs
 import coaching
 import fit_parser
 import metrics
+import notes
 import services
+import settings
 import storage
 import training_load as tl
 from models import ActivitySummary, Lap, format_speed_or_pace
 
 FORMAT = "training_analyze/export"
-VERSION = 4
+VERSION = 5
 # What can be exported: 0 = this week so far (Monday to today), else that many complete
 # Monday-Sunday weeks ending last Sunday.
 CHOICES = (0, 1, 4, 12, 24)
@@ -37,7 +40,10 @@ UNITS = {
     "age": "whole years, from the birth year only",
     "laps": "an activity's structure: the device's own laps (auto-lap / lap button / workout steps) in order, 'interval' = marked by the user as a work interval",
     "paused_s": "time within a lap / split / activity spent stopped (no movement, power or cadence for 10 s or more) or not recording; pace, HR, power and NP are over the moving time",
-    "splits": "inside a lap: that lap cut every 300 m (runs) or 1 km (rides) from the recorded stream, the last one possibly shorter; a leftover under 30% of a split joins the one before; laps under 1.5 splits long have none",
+    # "splits": see splits_help() — the sizes are settings
+    "climbs": "an activity's uphill stretches found on its elevation profile: rides >= 500 m and +20 m, runs/hikes >= 150 m and +10 m, "
+              "averaging >= 3%; max_grade_pct over 200 m (rides) / 50 m (on foot); duration_s and vam_m_h (metres climbed per hour) over the "
+              "moving time; w_per_kg with the weight on the day",
 }
 ATHLETE_HELP = (
     "Top-level 'athlete': current profile and HR zones (zone_floors_bpm = lower limits of "
@@ -61,6 +67,8 @@ ANALYSIS_GUIDE = [
     "(each step's target, what was done, a verdict); 'planned' is the workout as written; 'activity' is what was recorded, "
     "its 'laps' the session's structure (watch laps / workout steps) with 'splits' inside each lap.",
     "'flags' are rule-based hints (thresholds in 'reference'), not diagnoses — confirm them against the data.",
+    "'athlete_note' (on some sessions) is the athlete's own feedback in their words — how it felt, why something was cut short "
+    "or missed; it may be in Polish. Weigh it with the data and answer it in the feedback.",
     "Useful feedback covers: was the week's plan done, were key sessions executed as intended (targets, pacing, fade), "
     "was easy kept easy, is load progressing safely, recovery signs (resting HR, decoupling, HR drift), and what to adjust next.",
 ]
@@ -144,7 +152,10 @@ def workout_steps(steps: list[dict], sport: str) -> list[dict]:
     for step in steps:
         if step.get("type") == "RepeatGroupDTO" or step.get("workoutSteps"):
             iterations = int(step.get("numberOfIterations") or step.get("endConditionValue") or 1)
-            out.append({"repeat": iterations, "steps": workout_steps(step.get("workoutSteps") or [], sport)})
+            group = {"repeat": iterations, "steps": workout_steps(step.get("workoutSteps") or [], sport)}
+            if step.get("skipLastRestStep"):
+                group["skip_last_rest"] = True
+            out.append(group)
             continue
         item = {"type": (step.get("stepType") or {}).get("stepTypeKey") or "other", "duration": _duration(step)}
         target = _target(step, sport)
@@ -154,6 +165,8 @@ def workout_steps(steps: list[dict], sport: str) -> list[dict]:
             item["description"] = step["description"]
         if step.get("exerciseName"):
             item["exercise"] = step["exerciseName"].lower()
+        elif step.get("category"):  # e.g. CARDIO for a skipping warm-up
+            item["category"] = step["category"].lower()
         if step.get("weightValue"):
             unit = (step.get("weightUnit") or {}).get("unitKey")
             item["weight_kg" if unit in (None, "kilogram") else f"weight_{unit}"] = step["weightValue"]
@@ -191,12 +204,13 @@ def _planned(item: tl.WeekItem, title: str, day: date) -> dict:
 
 
 # An activity's structure is a tree: its device laps (auto-lap / lap button / workout
-# steps, with the user's interval marks) are the branches, each with its own fixed-distance
-# splits as leaves — fine enough to see pacing within a rep or a long block (300 m on foot,
-# 1 km on the bike). A lap under MIN_SPLITS_PER_LAP splits long has no leaves: it is
-# about one split already (a 300-400 m rep). A leftover shorter than MIN_LAST_SPLIT of a
-# split joins the one before it (a 2059 m lap is 1000 + 1059 m, not 1000 + 1000 + 59 m).
-SPLIT_DISTANCE_M = {"running": 300.0, "cycling": 1000.0}
+# steps, with the user's interval marks) are the branches, each with its own fixed-size
+# splits as leaves — fine enough to see pacing within a rep or a long block. The split size
+# per sport is a setting (settings.EXPORT_SPLIT_KEYS: by default 300 m on foot, 1 km on the
+# bike, none in the pool), a distance or a time. A lap under MIN_SPLITS_PER_LAP splits long
+# has no leaves: it is about one split already (a 300-400 m rep). A leftover shorter than
+# MIN_LAST_SPLIT of a split joins the one before it (a 2059 m lap is 1000 + 1059 m, not
+# 1000 + 1000 + 59 m).
 MIN_SPLITS_PER_LAP = 1.5
 MIN_LAST_SPLIT = 0.3
 # Columns of a lap / split, per kind of sport (laps carry the same keys as objects).
@@ -246,16 +260,26 @@ def _segment(segment: Lap, sport: str, records: list) -> dict:
     return out
 
 
-def _lap_node(lap: Lap, activity_sport: str, records: list, offset: timedelta | None) -> dict:
+def _lap_node(lap: Lap, activity_sport: str, records: list, offset: timedelta | None,
+              splits_by_sport: dict[str, tuple[str, float] | None]) -> dict:
     sport = lap.sport or activity_sport
     lap_records = fit_parser.lap_record_slice(records, lap, offset) if offset is not None else []
     values = _segment(lap, sport, lap_records)
     node = {"lap": values.pop("split"), **{k: v for k, v in values.items() if v is not None}, "interval": lap.is_interval}
     if lap.sport and lap.sport != activity_sport:
         node["sport"] = lap.sport
-    meters = SPLIT_DISTANCE_M.get(tl.sport_family(sport))
-    if meters and lap.distance_m >= MIN_SPLITS_PER_LAP * meters and sum(r.distance_m is not None for r in lap_records) >= 2:
-        splits = fit_parser.split_by_distance(lap_records, meters, offset, min_tail_fraction=MIN_LAST_SPLIT)
+    split = splits_by_sport.get(tl.sport_family(sport))
+    if split is None:
+        return node
+    mode, size = split
+    by_distance = mode == "distance"
+    long_enough = (lap.distance_m if by_distance else lap.duration_s) >= MIN_SPLITS_PER_LAP * size
+    has_stream = sum((r.distance_m is not None) if by_distance else True for r in lap_records) >= 2
+    if long_enough and has_stream:
+        if by_distance:
+            splits = fit_parser.split_by_distance(lap_records, size, offset, min_tail_fraction=MIN_LAST_SPLIT)
+        else:
+            splits = fit_parser.split_by_time(lap_records, size, offset, min_tail_fraction=MIN_LAST_SPLIT)
         if len(splits) > 1:
             columns = FOOT_COLUMNS if _is_foot(sport) else RIDE_COLUMNS
             rows = []
@@ -265,16 +289,37 @@ def _lap_node(lap: Lap, activity_sport: str, records: list, offset: timedelta | 
             # Drop columns with no data in any split (no power meter, no dynamics pod...).
             keep = [i for i, c in enumerate(columns) if any(row[i] is not None for row in rows)]
             node["splits"] = {
-                "split_m": meters,
+                ("split_m" if by_distance else "split_s"): size,
                 "columns": [columns[i] for i in keep],
                 "rows": [[row[i] for i in keep] for row in rows],
             }
     return node
 
 
-def _lap_tree(a: ActivitySummary, laps: list[Lap], records: list) -> list[dict]:
+def export_splits() -> dict[str, tuple[str, float] | None]:
+    """The split size per sport family, from the settings."""
+    values = settings.load()
+    return {family: settings.export_split(family, values) for family in settings.EXPORT_SPLIT_KEYS}
+
+
+def splits_help(splits: dict[str, tuple[str, float] | None]) -> str:
+    def size(split) -> str:
+        mode, value = split
+        return f"{value:g} m" if mode == "distance" else f"{value:g} s"
+
+    sizes = [f"{size(split)} ({family})" for family, split in splits.items() if split]
+    if not sizes:
+        return "none exported"
+    return (
+        f"inside a lap: that lap cut every {', '.join(sizes)} from the recorded stream (other sports: none), "
+        "the last one possibly shorter; a leftover under 30% of a split joins the one before; laps under 1.5 splits long have none; "
+        "'split_m' / 'split_s' gives the size"
+    )
+
+
+def _lap_tree(a: ActivitySummary, laps: list[Lap], records: list, splits_by_sport: dict) -> list[dict]:
     offset = fit_parser.load_utc_offset(a.activity_id, a.start_time_local) if records else None
-    return [_lap_node(lap, a.sport, records, offset) for lap in laps]
+    return [_lap_node(lap, a.sport, records, offset, splits_by_sport) for lap in laps]
 
 
 def _zones(zones) -> list[dict]:
@@ -282,6 +327,34 @@ def _zones(zones) -> list[dict]:
         {"zone": z.zone_number, "from": _r(z.low_boundary, 0), "to": _r(z.high_boundary, 0), "seconds": _r(z.seconds, 0)}
         for z in zones
     ]
+
+
+CLIMB_COLUMNS = (
+    "climb", "start_km", "length_m", "gain_m", "avg_grade_pct", "max_grade_pct", "duration_s",
+    "vam_m_h", "pace_or_speed", "avg_hr", "avg_power_w", "w_per_kg", "cadence",
+)
+
+
+def _climbs_table(a: ActivitySummary, records: list) -> dict | None:
+    """The activity's climbs (climbs.find) as a table, or None when it has none."""
+    found = climbs.find(records, a.sport)
+    if not found:
+        return None
+    foot = climbs.kind(a.sport) == "foot"
+    weight = climbs.weight_on(a.start_time_local[:10])
+    rows = []
+    for climb in found:
+        stats = climbs.climb_stats(climb, records, weight, foot)
+        speed = climb.length_m / stats.moving_s if stats and stats.moving_s else None
+        rows.append([
+            climb.label, _r(climb.start_m / 1000, 2), _r(climb.length_m, 0), _r(climb.gain_m, 0),
+            _r(climb.grade * 100), _r(climb.max_grade * 100), _r(stats.moving_s, 0) if stats else None,
+            _r(stats.vam_m_h, 0) if stats else None, _pace_text(speed, a.sport),
+            _r(stats.avg_hr, 0) if stats else None, _r(stats.avg_power_w, 0) if stats else None,
+            _r(stats.w_per_kg, 2) if stats else None, _r(stats.cadence, 0) if stats else None,
+        ])
+    keep = [i for i, c in enumerate(CLIMB_COLUMNS) if any(row[i] is not None for row in rows)]
+    return {"columns": [CLIMB_COLUMNS[i] for i in keep], "rows": [[row[i] for i in keep] for row in rows]}
 
 
 # Strength sets are a table: column names once, one row per set.
@@ -326,6 +399,7 @@ class _Context:
     hr_zones: dict
     power_zones: dict
     thresholds: tl.Thresholds
+    splits: dict[str, tuple[str, float] | None]  # split size per sport family (export_splits)
 
 
 def _activity(a: ActivitySummary, item: tl.WeekItem, ctx: _Context) -> dict:
@@ -390,7 +464,10 @@ def _activity(a: ActivitySummary, item: tl.WeekItem, ctx: _Context) -> dict:
                 "time_at_or_above_reference_pct": round(sum(c >= coaching.CADENCE_TARGET_SPM for c in cadence) / len(cadence) * 100),
             }
     laps = storage.load_laps(a.activity_id)
-    out["laps"] = _lap_tree(a, laps, records)
+    out["laps"] = _lap_tree(a, laps, records, ctx.splits)
+    climb_table = _climbs_table(a, records)
+    if climb_table:
+        out["climbs"] = climb_table
     sets = storage.load_exercise_sets(a.activity_id) if services.is_strength(a) else None
     if sets:
         out["strength_sets"] = _sets_table(sets)
@@ -462,6 +539,9 @@ def _session(item: tl.WeekItem, ctx: _Context) -> dict:
         out["planned"] = _planned(item, item.title, item.day)
     if act is not None:
         out["activity"] = act
+    note = notes.item_note(item)
+    if note:
+        out["athlete_note"] = note
     return out
 
 
@@ -650,7 +730,7 @@ def build(weeks: int, today: date | None = None, notes: list[str] | None = None)
         notes.append("Athlete parameters (weight, resting HR, VO2max, threshold history) aren't downloaded — export while logged in")
 
     last = services.load_training_week(last_monday, today, history_days=(today - period_start).days + 7)
-    ctx = _Context(by_id, route_names, stats, profile.get("hr_zones") or {}, profile.get("power_zones") or {}, last.thresholds)
+    ctx = _Context(by_id, route_names, stats, profile.get("hr_zones") or {}, profile.get("power_zones") or {}, last.thresholds, export_splits())
     points = {p.day: p for p in last.pmc}
     week_docs = []
     for start in starts:
@@ -699,7 +779,7 @@ def build(weeks: int, today: date | None = None, notes: list[str] | None = None)
         "daily_load": daily,
         "notes": sorted(set(notes), key=notes.index),
         "reference": {
-            "units": UNITS,
+            "units": {**UNITS, "splits": splits_help(ctx.splits)},
             "status_meanings": STATUS_HELP,
             "fitness_meaning": FITNESS_HELP,
             "metrics_meaning": METRICS_HELP,

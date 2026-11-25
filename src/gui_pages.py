@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 import compare
+import data_mirror
 import display
+import notes
 import fit_parser
 import garmin_client
 import leaderboard
@@ -282,6 +284,18 @@ class MainPage(Page):
         if ok and text in texts:
             getattr(self, display.MAIN_OPTIONS[texts.index(text)][0])()
 
+    def pull_server(self) -> None:
+        link = data_mirror.load_link()
+        url, ok = QInputDialog.getText(self, "Pull data from the server", data_mirror.URL_PROMPT, text=link.get("url", ""))
+        if not ok or not url.strip():
+            return
+        password, ok = QInputDialog.getText(self, "Pull data from the server", data_mirror.PASSWORD_PROMPT,
+                                            QLineEdit.EchoMode.Password, link.get("password", ""))
+        if not ok:
+            return
+        if QMessageBox.question(self, "Pull data from the server", data_mirror.CONFIRM_PROMPT) == QMessageBox.StandardButton.Yes:
+            self._run_job(lambda: data_mirror.pull_message(url, password, progress=self._progress))
+
     def import_tpv(self) -> None:
         self._run_job(lambda: tpv_import.import_message(progress=self._progress))
 
@@ -322,6 +336,13 @@ class SettingsPage(Page):
                 self.checks[field.key] = combo
                 self.layout_.addWidget(label(field.label, "pageTitle"))
                 self.layout_.addLayout(row_layout(combo))
+            elif field.kind == "split":
+                edit = QLineEdit(values[field.key])
+                edit.setPlaceholderText("none")
+                edit.setMaximumWidth(160)
+                self.checks[field.key] = edit
+                self.layout_.addWidget(label(field.label, "pageTitle"))
+                self.layout_.addLayout(row_layout(edit))
             else:
                 self.layout_.addWidget(label(field.label, "pageTitle"))
                 boxes = {}
@@ -347,9 +368,15 @@ class SettingsPage(Page):
                 values[field.key] = checks.isChecked()
             elif field.kind == "choice":
                 values[field.key] = checks.currentData()
+            elif field.kind == "split":
+                values[field.key] = checks.text().strip()
             else:
                 values[field.key] = [sport for sport, box in checks.items() if box.isChecked()]
-        settings.save(values)
+        try:
+            settings.save(values)
+        except ValueError as e:
+            self.notify(str(e), "warning")
+            return
         self.notify(f"Settings saved to {storage.SETTINGS_PATH}")
         self.window_.pop()
 
@@ -403,9 +430,12 @@ class LapsPage(Page):
         self.table = make_table(self.session.columns)
         self.interval_tiles = StatRow()
         self.interval_hint = label("", "status")
+        self.note_label = label("", "status", wrap=True)
+        self._show_note()
         self.layout_.addWidget(heading)
         self.layout_.addWidget(activity_tiles)
         self.layout_.addWidget(self.metric_tiles)
+        self.layout_.addWidget(self.note_label)
         if self.session.multisport:
             legs_row = QHBoxLayout()
             legs_row.setSpacing(10)
@@ -445,6 +475,7 @@ class LapsPage(Page):
         self.bind("t", "Strength sets", self.strength_sets)
         self.bind("b", "Route leaderboard", self.leaderboard)
         self.bind("e", "Rename route", self.rename_route)
+        self.bind("n", "Note for coach", self.edit_note)
         self.bind("g", "Map", self.open_map)
         self.bind("y", "Copy table", lambda: copy_text(self, self.session.copy_tsv(), f"{self.table.rowCount()} laps"))
         attach_context_menu(self.table, lambda row: display.lap_menu(self.session.row(row)), {
@@ -452,13 +483,24 @@ class LapsPage(Page):
             "toggle_filter": self.toggle_filter, "map": self.open_map, "compare": self.compare,
             "phase_metrics": self.histograms, "physical_laps": self.physical_laps,
             "zones": lambda: self.window_.push(ZonesPage(self.window_, activity, client)),
-            "leaderboard": self.leaderboard, "rename_route": self.rename_route,
+            "leaderboard": self.leaderboard, "rename_route": self.rename_route, "note": self.edit_note,
             "copy": lambda: copy_text(self, self.session.copy_tsv(), f"{self.table.rowCount()} laps"),
         })
         self._rebuild()
         # First open of a long activity parses its FIT file (seconds): load off the UI thread,
         # then fill the PHYSICAL section (seconds again on a long ride).
         run_background(self.session.map_layers, self._track_loaded, self._track_failed)
+
+    def _show_note(self) -> None:
+        note = self.session.note()
+        self.note_label.setText(f"Note: {note}" if note else "")
+        self.note_label.setVisible(bool(note))
+
+    def edit_note(self) -> None:
+        text, ok = QInputDialog.getMultiLineText(self, "Note for the coach", notes.EDIT_PROMPT, self.session.note())
+        if ok:
+            self.notify(self.session.save_note(text))
+            self._show_note()
 
     def _track_loaded(self, _) -> None:
         self._refresh_side_map(refit=True)
@@ -467,6 +509,7 @@ class LapsPage(Page):
             self.metric_tiles.set_stats(stats)
             self.metric_tiles.setVisible(True)
         if not self.session.auto_detect:
+            self._rebuild()  # (the CLIMBS section, found with the records)
             return
         run_background(
             self.session.detect_physical_laps,
@@ -1227,12 +1270,13 @@ class TrainingWeekPage(Page):
         self.bind("m", "Move workout", self.move_workout)
         self.bind("x", "Cancel workout", self.cancel_workout)
         self.bind("l", "Link/unlink plan", self.link)
+        self.bind("n", "Note for coach", self.edit_note)
         self.bind("e", "Export weeks", self.export)
         self.bind("y", "Copy table", self.copy)
         self.table.cellActivated.connect(lambda *_: self.open_activity())
         attach_context_menu(self.table, lambda row: display.week_menu(self._selected_item()), {
             "open": self.open_activity, "move": self.move_workout, "cancel": self.cancel_workout,
-            "link": self.link, "export": self.export, "copy": self.copy,
+            "link": self.link, "note": self.edit_note, "export": self.export, "copy": self.copy,
         })
         self._load_view()
         self.refresh()
@@ -1320,6 +1364,18 @@ class TrainingWeekPage(Page):
             done,
             failed,
         )
+
+    def edit_note(self) -> None:
+        item = self._selected_item()
+        key = notes.item_key(item) if item else None
+        if key is None:
+            self.notify("Pick an activity or a planned workout", "warning")
+            return
+        text, ok = QInputDialog.getMultiLineText(self, "Note for the coach", f"{display.week_item_title(item)}\n\n{notes.EDIT_PROMPT}", notes.get(key))
+        if ok:
+            notes.save(key, text)
+            self.notify("Note saved — it goes into the training export" if text.strip() else "Note deleted")
+            self._load_view(keep_row=True)
 
     def _selected_item(self) -> training_load.WeekItem | None:
         row = self.table.currentRow()

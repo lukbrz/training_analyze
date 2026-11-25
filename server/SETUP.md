@@ -156,7 +156,7 @@ The laptop then still has its own copy. Both sync from Garmin, but marks or link
 # or set it once: export TA_SERVER_URL=http://192.168.88.10:8080
 ```
 
-You see the same data as on every other device; exports save to your Downloads folder. Without `--server`, the desktop app works on the laptop's own data as before.
+You see the same data as on every other device; exports save to your Downloads folder. Without `--server`, the desktop app works on the laptop's own data as before. To try a new version on the server's data, pull a copy of it to the laptop: see "Testing a new version on the server's data" in the README.
 
 **Terminal app on the server:**
 

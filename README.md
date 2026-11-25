@@ -101,7 +101,7 @@ Every screen lists its keys in the footer at the bottom. In the desktop and web 
 | `w` | Workouts: upload planned workouts to Garmin Connect |
 | `c` | Calendar & training load for the week |
 | `p` | Settings (see below) |
-| `x` | Options, for jobs you rarely need: **Sync full history** (your whole Garmin history, not just the last year; asks first; run it again to carry on if Garmin stops it part-way) and **Import TPV files** (add TrainingPeaks Virtual recordings that never came through Garmin Connect, see below) |
+| `x` | Options, for jobs you rarely need: **Sync full history** (your whole Garmin history, not just the last year; asks first; run it again to carry on if Garmin stops it part-way) **Import TPV files** (add TrainingPeaks Virtual recordings that never came through Garmin Connect, see below) and, in the terminal and desktop apps, **Pull data from the server** (see [Testing a new version on the server's data](#testing-a-new-version-on-the-servers-data)) |
 | `y` | Copy the table to the clipboard (tab-separated, pastes into a spreadsheet) |
 | `Enter` | Open the selected activity |
 
@@ -115,16 +115,18 @@ Stored in `data/settings.json`:
 - **Archive past workouts:** moves week plans and workout files whose dates have all passed into `workouts/archive/`.
 - **Show archived workouts:** lists the archive on the Workouts screen again.
 - **Find physical laps automatically:** turn off to skip loop detection when an activity opens (`p` there still finds them).
+- **Week export: running / cycling / swimming splits:** the size each lap is cut into in the training export (`e` in the calendar): a distance (`300m`, `1km`, `25m` — a number followed by `m` means metres here) or a time (`30s`, `2min`, `1:30`). Empty means laps only. Defaults: 300m for runs, 1km for rides, none for swims.
 
 ### Activity laps
 
 The laps list has three sections:
 
-- **INTERVALS:** every lap you marked, from any section, in time order, with its phase splits. Laps from a split are prefixed `S` and physical laps `P`.
+- **INTERVALS:** every lap you marked, from any section, in time order, with its phase splits. Laps from a split are prefixed `S`, physical laps `P`, and climbs keep their `C` numbers.
 - **LAPS:** your watch's own laps, or a whole-activity split once you type one (e.g. `1km`) and press Split. Reset brings back the watch laps.
 - **PHYSICAL:** laps of a repeated loop (track or park laps), found from GPS automatically when the activity opens. The loops are numbered; the way to the loop and the way back show as `in` and `out`.
+- **CLIMBS:** the uphill stretches of a run, hike or ride, found on its elevation profile: `C1 5%` is the first climb, averaging 5%. A climb counts from 150 m and +10 m on foot, or 500 m and +20 m on a bike, averaging at least 3%; a short dip on the way doesn't end it. The header gives the total gain and the best VAM (metres climbed per hour). Copy table (`y`) adds each climb's grade, steepest grade, VAM and W/kg; the week export lists the climbs of every activity.
 
-Marks on the watch's laps are saved. Marks on a split or on physical laps last until you leave the activity.
+Marks on the watch's laps are saved. Marks on a split, on physical laps or on climbs last until you leave the activity.
 
 | Key | Action |
 | --- | --- |
@@ -137,6 +139,7 @@ Marks on the watch's laps are saved. Marks on a split or on physical laps last u
 | `z` | HR and power zones |
 | `g` | Full-size map (desktop and web apps) |
 | `t` | Strength sets: exercise, reps, weight, volume and rest of each set (strength sessions) |
+| `n` | Note for the coach: how the session felt, what went wrong… It shows under the activity and goes into the training export as the session's `athlete_note` |
 | `y` | Copy the table |
 
 **Comparing intervals (`c`)** draws power, HR and speed of the marked intervals over time, distance or % of the interval:
@@ -175,6 +178,7 @@ Each run or ride also shows its **efficiency factor** (power or speed per heartb
 | `m` | Move the selected planned workout to another day of its week, in Garmin Connect (your watch gets it on its next sync) |
 | `x` | Cancel the selected planned workout: removes it from the Garmin Connect calendar but keeps it in your workout library (asks first) |
 | `l` | Link a planned workout with the activity that carried it out, e.g. Saturday's run done on Sunday, or an activity recorded without the workout on the watch. On a linked row, `l` unlinks them |
+| `n` | Note for the coach on the selected session — also on a planned or missed workout ("skipped: sick"). Rows with a note show ✎; the export passes notes on as `athlete_note` |
 | `e` | Export this week so far (Monday to today), or the last 1, 4, 12 or 24 full weeks (Monday to Sunday, ending last Sunday), to one JSON file in `exports/` for another AI agent to analyse |
 
 A planned workout counts as done when an activity of the same sport is on the same day. Links override this. They are stored only in this app (`data/plan_links.json`), because Garmin has no such link.
@@ -194,7 +198,13 @@ Values are in seconds, metres, m/s, W and bpm, with paces also as text. The file
 
 ### Workouts
 
-Put workout files in the `workouts/` folder. Each file describes one structured workout (running, cycling or pool swimming) as JSON, following [`src/workout_schema.json`](src/workout_schema.json). See `workouts/example_6x600.json` and `workouts/example_swim.json` for examples.
+Put workout files in the `workouts/` folder. Each file describes one structured workout (running, cycling, pool swimming or strength training) as JSON, following [`src/workout_schema.json`](src/workout_schema.json). See `workouts/example_6x600.json`, `workouts/example_swim.json` and `workouts/example_strength.json` for examples.
+
+**Strength workouts** (`"sport": "strength"`):
+- Each set is a step with an `exercise`, a `reps` duration and optionally `weight_kg`. Rests between sets are `rest` steps, ending on time or the lap button.
+- Exercise names come from Garmin's own list, [`src/garmin_exercises.json`](src/garmin_exercises.json), for example `DUMBBELL_BENCH_PRESS` or `goblet squat`; case, spaces and underscores don't matter. With a name from that list, the watch shows the exercise and counts its reps.
+- A name Garmin doesn't know is refused, and the error suggests the closest ones.
+- A repeat can have `"skip_last_rest": true`, so the last set has no rest after it.
 
 | Key | Action |
 | --- | --- |
@@ -205,7 +215,7 @@ Put workout files in the `workouts/` folder. Each file describes one structured 
 
 Past plans move to `workouts/archive/` automatically (see Settings). Nothing is deleted, and the app still knows they were uploaded.
 
-**Planning with an AI assistant:** give an AI assistant (ChatGPT, Claude, …) the contents of `src/workout_schema.json` and ask it for workouts that follow it. A whole week can come as one `.zip` with one `.json` per workout. Drop the zip into `workouts/`; the app unpacks it and shows it as a collapsible week.
+**Planning with an AI assistant:** give an AI assistant (ChatGPT, Claude, …) the contents of `src/workout_schema.json` and ask it for workouts that follow it. For strength workouts, give it `src/garmin_exercises.json` as well. The planned strength workouts in the week export use the same shape, so the assistant can start from those. A whole week can come as one `.zip` with one `.json` per workout. Drop the zip into `workouts/`; the app unpacks it and shows it as a collapsible week.
 
 ### Pauses, virtual rides and route leaderboards
 
@@ -224,6 +234,16 @@ In the desktop and web apps, and in the terminal app if it gets mouse clicks, ri
 The web app can run on a home server, reachable from your phone and laptop over a VPN. Each athlete gets their own container, password, Garmin login and data. It syncs whenever you open it, and every night it syncs, reprocesses after app updates, and refreshes the calendar. Setup, step by step (Arch Linux, rootless Podman, WireGuard on the router): [`server/SETUP.md`](server/SETUP.md).
 
 The desktop app can show the server instead of the laptop's own data: `./run_gui.sh --server http://<server>:8080`.
+
+### Testing a new version on the server's data
+
+The server updates itself every night, so the laptop can be where a new version is tried first, on the server's real data:
+
+1. On the laptop, in the terminal or desktop app (without `--server`), choose `x` → **Pull data from the server**. Give the server's address (e.g. `http://192.168.88.100:8080`) and its password; both are remembered in `.server_link.json`, readable only by you.
+2. The laptop's `data/` and `workouts/` become a copy of the server's. Only files that differ are downloaded, so after the first pull it takes seconds. Files it replaces or removes are moved to `backups/`; the laptop's own data from before the first pull stays in `backups/before-first-pull/`.
+3. Press `r` to reprocess the copy with the laptop's version, and check the new features.
+
+Notes, marks and route names made on the laptop are replaced by the next pull, so make lasting ones on the server. The server needs this version (or newer) to offer its data: update it first if the pull says so.
 
 ## Options
 

@@ -7,20 +7,27 @@ catalogue — not guessed — except the swim pool-length unit, which no existin
 account had (see POOL_LENGTH_UNIT).
 """
 
+import difflib
 import json
 import zipfile
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 import jsonschema
 
+import training_load as tl
 from models import format_duration
 
 SCHEMA_PATH = Path(__file__).parent / "workout_schema.json"
+# Garmin's exercise catalogue, {category: [exercise names]}, from Garmin Connect's own
+# https://connect.garmin.com/web-data/exercises/Exercises.json (Nov 2026; muscles left out).
+EXERCISES_PATH = Path(__file__).parent / "garmin_exercises.json"
 
 SPORT_TYPES = {
     "running": {"sportTypeId": 1, "sportTypeKey": "running", "displayOrder": 1},
     "cycling": {"sportTypeId": 2, "sportTypeKey": "cycling", "displayOrder": 2},
     "swimming": {"sportTypeId": 4, "sportTypeKey": "swimming", "displayOrder": 4},
+    "strength": {"sportTypeId": 5, "sportTypeKey": "strength_training", "displayOrder": 3},
 }
 STEP_TYPES = {
     "warmup": 1, "cooldown": 2, "interval": 3, "recovery": 4, "rest": 5, "repeat": 6, "other": 7,
@@ -30,6 +37,7 @@ END_CONDITIONS = {
     "time": {"conditionTypeId": 2, "conditionTypeKey": "time", "displayOrder": 2, "displayable": True},
     "distance": {"conditionTypeId": 3, "conditionTypeKey": "distance", "displayOrder": 3, "displayable": True},
     "iterations": {"conditionTypeId": 7, "conditionTypeKey": "iterations", "displayOrder": 7, "displayable": False},
+    "reps": {"conditionTypeId": 10, "conditionTypeKey": "reps", "displayOrder": 10, "displayable": True},
 }
 TARGET_TYPES = {
     "no.target": 1, "power.zone": 2, "cadence": 3, "heart.rate.zone": 4, "pace.zone": 6,
@@ -42,6 +50,8 @@ EQUIPMENT_TYPES = {"fins": 1, "kickboard": 2, "paddles": 3, "pull_buoy": 4, "sno
 # Unverified: Garmin unit dicts elsewhere look like {"unitId", "unitKey", "factor"}, and metre
 # is unit 1 (factor 100, i.e. stored in cm). If a swim upload is rejected, check this first.
 POOL_LENGTH_UNIT = {"unitId": 1, "unitKey": "meter", "factor": 100.0}
+WEIGHT_UNIT = {"unitId": 8, "unitKey": "kilogram", "factor": 1000.0}
+STRENGTH_ONLY = ("exercise", "category", "weight_kg")
 
 
 class WorkoutError(ValueError):
@@ -155,6 +165,45 @@ def _most_specific(error: jsonschema.ValidationError) -> jsonschema.ValidationEr
     return max(leaves, key=lambda e: len(e.absolute_path))
 
 
+@cache
+def exercise_catalogue() -> dict[str, frozenset[str]]:
+    data = json.loads(EXERCISES_PATH.read_text(encoding="utf-8"))
+    return {category: frozenset(names) for category, names in data.items()}
+
+
+def _garmin_name(text: str) -> str:
+    """'goblet squat' / 'Goblet_Squat' -> 'GOBLET_SQUAT'."""
+    return "_".join(text.replace("_", " ").split()).upper()
+
+
+def resolve_exercise(step: dict) -> tuple[str | None, str | None]:
+    """A strength step's (category, exercise name) as Garmin knows them — (None, None) when
+    it names neither. Raises WorkoutError, with the closest names, for one Garmin doesn't
+    have: the watch would show an unknown exercise and not count its reps."""
+    catalogue = exercise_catalogue()
+    category = _garmin_name(step["category"]) if step.get("category") else None
+    name = _garmin_name(step["exercise"]) if step.get("exercise") else None
+    if category is not None and category not in catalogue:
+        close = difflib.get_close_matches(category, catalogue, n=3)
+        raise WorkoutError(f"unknown exercise category {step['category']!r}" + (f" (did you mean {', '.join(close)}?)" if close else ""))
+    if name is None:
+        return category, None
+    if category is not None:
+        if name not in catalogue[category]:
+            close = difflib.get_close_matches(name, catalogue[category], n=3)
+            raise WorkoutError(f"{category} has no exercise {step['exercise']!r}" + (f" (did you mean {', '.join(close)}?)" if close else ""))
+        return category, name
+    found = [c for c, names in catalogue.items() if name in names]
+    if not found:
+        close = difflib.get_close_matches(name, {n for names in catalogue.values() for n in names}, n=3)
+        raise WorkoutError(f"unknown exercise {step['exercise']!r}" + (f" (did you mean {', '.join(close)}?)" if close else ""))
+    if len(found) == 1:
+        return found[0], name
+    if name in found:  # e.g. CURL: the plain CURL category, not BANDED_EXERCISES' CURL
+        return name, name
+    raise WorkoutError(f"exercise {step['exercise']!r} is in several categories ({', '.join(found)}) — add a 'category'")
+
+
 def validate(workout: dict) -> None:
     """Raise WorkoutError describing every problem: schema violations first (with the JSON
     path, so an agent can fix its own output), then the cross-field rules a schema can't
@@ -171,7 +220,7 @@ def validate(workout: dict) -> None:
     sport = workout["sport"]
     problems = []
     for step in _iter_steps(workout["steps"]):
-        label = step.get("description") or step["type"]
+        label = step.get("description") or step.get("exercise") or step["type"]
         target = step.get("target")
         if target and target["type"] == "pace":
             if sport == "cycling":
@@ -182,6 +231,21 @@ def validate(workout: dict) -> None:
             problems.append(f"{label}: {target['type']} 'from' must be <= 'to'")
         if sport != "swimming" and ("stroke" in step or "equipment" in step):
             problems.append(f"{label}: stroke/equipment are only for swimming")
+        if sport == "strength":
+            if target:
+                problems.append(f"{label}: strength steps take no target")
+            if "distance_m" in step["duration"]:
+                problems.append(f"{label}: strength steps end on reps, time or the lap button, not a distance")
+            try:
+                resolve_exercise(step)
+            except WorkoutError as e:
+                problems.append(f"{label}: {e}")
+        else:
+            if "reps" in step["duration"]:
+                problems.append(f"{label}: a reps duration is only for strength workouts")
+            extra = [key for key in STRENGTH_ONLY if key in step]
+            if extra:
+                problems.append(f"{label}: {', '.join(extra)} — only for strength workouts")
     if problems:
         raise WorkoutError("\n".join(problems))
 
@@ -226,6 +290,8 @@ def _end_condition_fields(duration: dict) -> dict:
         return {"endCondition": END_CONDITIONS["time"], "endConditionValue": float(duration["time_s"])}
     if "distance_m" in duration:
         return {"endCondition": END_CONDITIONS["distance"], "endConditionValue": float(duration["distance_m"])}
+    if "reps" in duration:
+        return {"endCondition": END_CONDITIONS["reps"], "endConditionValue": float(duration["reps"])}
     return {"endCondition": END_CONDITIONS["lap.button"]}
 
 
@@ -253,6 +319,7 @@ def _convert_steps(steps: list[dict], sport: str, counter: _Counter, child_step_
                 "endCondition": END_CONDITIONS["iterations"],
                 "endConditionValue": float(step["repeat"]),
                 "smartRepeat": False,
+                "skipLastRestStep": bool(step.get("skip_last_rest")),
             }
             group["workoutSteps"] = _convert_steps(step["steps"], sport, counter, group_id)
             out.append(group)
@@ -273,6 +340,16 @@ def _convert_steps(steps: list[dict], sport: str, counter: _Counter, child_step_
             if "equipment" in step:
                 eq = step["equipment"]
                 dto["equipmentType"] = {"equipmentTypeId": EQUIPMENT_TYPES[eq], "equipmentTypeKey": eq, "displayOrder": EQUIPMENT_TYPES[eq]}
+        if sport == "strength":
+            # As in the user's own Garmin strength workouts: a category alone (e.g. CARDIO
+            # for a skipping warm-up) carries an empty exercise name.
+            category, name = resolve_exercise(step)
+            if category:
+                dto["category"] = category
+                dto["exerciseName"] = name or ""
+            if step.get("weight_kg"):
+                dto["weightValue"] = float(step["weight_kg"])
+                dto["weightUnit"] = WEIGHT_UNIT
         out.append(dto)
     return out
 
@@ -300,11 +377,21 @@ def _estimate(steps: list[dict], sport: str, repeat: int = 1) -> tuple[float, fl
     return seconds * repeat, meters * repeat
 
 
+def _estimated_s(workout: dict, segment_steps: list[dict] | None = None) -> float:
+    """Rough length of the workout: strength from its sets and rests (as the calendar sizes
+    planned strength sessions), other sports from their timed or paced steps."""
+    if workout["sport"] == "strength":
+        steps = segment_steps if segment_steps is not None else _convert_steps(workout["steps"], "strength", _Counter(), None)
+        return tl.strength_duration_s({"workoutSegments": [{"workoutSteps": steps}]})
+    return _estimate(workout["steps"], workout["sport"])[0]
+
+
 def to_garmin(workout: dict) -> dict:
     sport = workout["sport"]
-    seconds, meters = _estimate(workout["steps"], sport)
+    steps = _convert_steps(workout["steps"], sport, _Counter(), None)
+    _, meters = _estimate(workout["steps"], sport)
     # The agent's own estimate wins: it knows how long lap-button steps are meant to take.
-    seconds = workout.get("estimated_duration_s") or seconds
+    seconds = workout.get("estimated_duration_s") or _estimated_s(workout, steps)
     dto = {
         "workoutName": workout["name"],
         "description": workout.get("description"),
@@ -315,7 +402,7 @@ def to_garmin(workout: dict) -> dict:
             {
                 "segmentOrder": 1,
                 "sportType": SPORT_TYPES[sport],
-                "workoutSteps": _convert_steps(workout["steps"], sport, _Counter(), None),
+                "workoutSteps": steps,
             }
         ],
     }
@@ -338,6 +425,14 @@ def _describe_target(target: dict | None, sport: str) -> str:
     return f"@ {target['from']}–{target['to']} {unit}"
 
 
+def _describe_exercise(step: dict) -> str:
+    category, name = resolve_exercise(step)
+    text = (name or category or "").replace("_", " ").lower()
+    if step.get("weight_kg"):
+        text += f" @ {step['weight_kg']:g} kg"
+    return text
+
+
 def describe(workout: dict) -> list[str]:
     """Human-readable outline of a workout for previewing before upload."""
     sport = workout["sport"]
@@ -347,16 +442,19 @@ def describe(workout: dict) -> list[str]:
         for step in steps:
             pad = "  " * indent
             if "repeat" in step:
-                lines.append(f"{pad}{step['repeat']}x:")
+                lines.append(f"{pad}{step['repeat']}x:" + ("  (no rest after the last)" if step.get("skip_last_rest") else ""))
                 lines.extend(lines_for(step["steps"], indent + 1))
                 continue
             d = step["duration"]
             amount = (
                 format_duration(d["time_s"]) if "time_s" in d
                 else f"{d['distance_m']:g} m" if "distance_m" in d
+                else f"{d['reps']} reps" if "reps" in d
                 else "until lap"
             )
             parts = [step["type"], amount, _describe_target(step.get("target"), sport)]
+            if sport == "strength":
+                parts.append(_describe_exercise(step))
             if sport == "swimming" and step["type"] != "rest":
                 parts.append(step.get("stroke", "free"))
             if step.get("description"):
@@ -364,7 +462,8 @@ def describe(workout: dict) -> list[str]:
             lines.append(pad + " ".join(p for p in parts if p))
         return lines
 
-    seconds, meters = _estimate(workout["steps"], sport)
+    _, meters = _estimate(workout["steps"], sport)
+    seconds = _estimated_s(workout)
     header = f"{workout['name']}  ({sport}"
     if sport == "swimming":
         header += f", {workout['pool_length_m']:g} m pool"

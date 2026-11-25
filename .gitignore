@@ -14,3 +14,7 @@ exports/
 
 # Files dropped in for "Import TPV files" (personal recordings)
 import/
+
+# Pull data from the server: this computer's link to it (password) and the replaced files
+.server_link.json
+backups/
