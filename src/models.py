@@ -77,6 +77,9 @@ class RecordPoint:
     vertical_oscillation_mm: float | None = None
     vertical_ratio_pct: float | None = None
     step_length_mm: float | None = None
+    # Treadmill incline in % from an incline sensor's Connect IQ field (NPE Runn's
+    # "inclineRunn"); None elsewhere.
+    incline_pct: float | None = None
 
 
 @dataclass

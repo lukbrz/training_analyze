@@ -164,7 +164,8 @@ class Frame:
         ui.page_title(f"{title} · {APP_TITLE}")
         self.page = title
         with ui.header().classes("items-center px-4 py-2 no-wrap"):
-            ui.label(APP_TITLE).classes("ta-title")
+            # The app's name goes to the main screen, from any page.
+            ui.link(APP_TITLE, "/").classes("ta-title no-underline")
             ui.label("·").classes("ta-status ta-dot")
             self.title = ui.label(title).classes("text-lg font-semibold ellipsis")
         with ui.footer().classes("px-3 py-1"):
@@ -189,7 +190,9 @@ class Frame:
             ui.menu_item(label, on_click=lambda: self._run(key, action))
 
     def bind_back(self, action: Callable | None = None) -> None:
-        self.bind("Escape", "Back", action or ui.navigate.back, shown_key="esc")
+        """esc: the page's own way out (closing a chart first...), ending in leave() — back,
+        or to the main screen on the server."""
+        self.bind("Escape", "Main screen" if State.server else "Back", action or leave, shown_key="esc")
 
     async def _on_key(self, e) -> None:
         if not e.action.keydown or e.action.repeat:
@@ -213,6 +216,16 @@ async def _call(action: Callable) -> None:
     result = action()
     if inspect.isawaitable(result):
         await result
+
+
+def leave() -> None:
+    """Leave a page. On the server (--server) that's always to the main screen: it's used
+    from phones, browser tabs opened from a link and the desktop client's window, where
+    "back" may lead out of the app or nowhere. The desktop app goes back where it came from."""
+    if State.server:
+        ui.navigate.to("/")
+    else:
+        ui.navigate.back()
 
 
 def notify(message: str, severity: str = "information") -> None:

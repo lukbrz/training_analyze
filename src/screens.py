@@ -675,7 +675,7 @@ class LapsScreen(ContextMenuMixin, Screen):
         self.track_layers = layers
         self._draw_track()
         if self.session.records is not None:
-            extra = display.activity_metrics_text(self.session.advanced_metrics(), self.session.pause_stat())
+            extra = display.activity_metrics_text(self.session.advanced_metrics(), self.session.pause_stat(), self.session.incline_stat())
             if extra:
                 self.summary_extra = extra
                 self._update_summary()

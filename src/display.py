@@ -725,10 +725,22 @@ def pause_stat(pauses: list[tuple[datetime, float]], elapsed_s: float, utc_offse
     return Stat("Moving time", format_duration(elapsed_s - paused), "", "accent", f"paused {where}{more}")
 
 
-def activity_metric_stats(m, pause: Stat | None = None) -> list[Stat]:
-    """Moving time (when paused) / efficiency factor / aerobic decoupling tiles (see
-    metrics.ActivityMetrics); empty when none applies."""
-    stats = [pause] if pause else []
+def incline_stat(records) -> Stat | None:
+    """A treadmill run's incline (from an incline sensor, see fit_parser._incline): average
+    over the moving records, with the range and the climb it adds up to; None without one."""
+    inclines = [r.incline_pct for r in records if r.incline_pct is not None]
+    if not inclines:
+        return None
+    altitudes = [r.altitude_m for r in records if r.altitude_m is not None]
+    climbed = f" · climbed {altitudes[-1] - altitudes[0]:.0f} m" if altitudes else ""
+    return Stat("Incline", f"{sum(inclines) / len(inclines):.1f}", "%", "yellow",
+                f"{min(inclines):g}–{max(inclines):g}% on the treadmill{climbed}")
+
+
+def activity_metric_stats(m, pause: Stat | None = None, incline: Stat | None = None) -> list[Stat]:
+    """Moving time (when paused) / treadmill incline / efficiency factor / aerobic
+    decoupling tiles (see metrics.ActivityMetrics); empty when none applies."""
+    stats = [s for s in (pause, incline) if s]
     if m.efficiency_factor is not None:
         stats.append(Stat("Efficiency factor", f"{m.efficiency_factor:.2f}", m.ef_basis, "accent", "output per heartbeat"))
     if m.decoupling_pct is not None:
@@ -737,10 +749,10 @@ def activity_metric_stats(m, pause: Stat | None = None) -> list[Stat]:
     return stats
 
 
-def activity_metrics_text(m, pause: Stat | None = None) -> str:
+def activity_metrics_text(m, pause: Stat | None = None, incline: Stat | None = None) -> str:
     return "  |  ".join(
-        f"{s.label}: {s.value} {s.unit}".rstrip() + (f" ({s.hint})" if s is pause else "")
-        for s in activity_metric_stats(m, pause)
+        f"{s.label}: {s.value} {s.unit}".rstrip() + (f" ({s.hint})" if s is pause or s is incline else "")
+        for s in activity_metric_stats(m, pause, incline)
     )
 
 
@@ -806,7 +818,7 @@ class MenuItem:
 MAIN_OPTIONS_PROMPT = "Options:"
 MAIN_OPTIONS = (
     ("sync_history", "Sync full history — every activity on Garmin Connect, not just new ones"),
-    ("import_tpv", "Import TPV files — TrainingPeaks Virtual recordings and custom-route GPX files from the import folder"),
+    ("import_tpv", "Import files — FIT recordings Garmin Connect doesn't have (RideCave, TrainingPeaks Virtual, other apps) and custom-route GPX files"),
     ("pull_server", "Pull data from the server — make this computer a test copy of the server's data"),
 )
 # Options the web app leaves out: it is the server.

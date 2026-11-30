@@ -195,6 +195,7 @@ def segment_stats(records: list[RecordPoint], foot: bool) -> dict:
         "avg_hr": _mean(hr), "min_hr": min(hr) if hr else None, "max_hr": max(hr) if hr else None,
         "avg_power_w": _mean(power), "np_w": normalized_power(records),
         "cadence": _mean([r.cadence for r in moving]),
+        "incline_pct": _mean([r.incline_pct for r in records if r.incline_pct is not None]),
     }
     out["moving_s"] = elapsed - paused_s
     if paused_s:

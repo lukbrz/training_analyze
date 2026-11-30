@@ -504,7 +504,7 @@ class LapsPage(Page):
 
     def _track_loaded(self, _) -> None:
         self._refresh_side_map(refit=True)
-        stats = display.activity_metric_stats(self.session.advanced_metrics(), self.session.pause_stat())
+        stats = display.activity_metric_stats(self.session.advanced_metrics(), self.session.pause_stat(), self.session.incline_stat())
         if stats:
             self.metric_tiles.set_stats(stats)
             self.metric_tiles.setVisible(True)

@@ -98,7 +98,7 @@ def parse(
             avg_speed_mps=_resolve_speed(session, distance_m, duration_s),
             avg_hr=session.get_value("avg_heart_rate"),
             avg_power=session.get_value("avg_power"),
-            total_ascent_m=session.get_value("total_ascent"),
+            total_ascent_m=field_value(session, "total_ascent"),
             virtual=session.get_value("sub_sport") == "virtual_activity",
         )
         if summary.avg_hr is None or summary.avg_power is None:
@@ -121,14 +121,21 @@ def parse(
                 "avg_speed_mps": _resolve_speed(lap_msg, lap_distance_m, lap_duration_s),
                 "avg_hr": lap_msg.get_value("avg_heart_rate"),
                 "avg_power": lap_msg.get_value("avg_power"),
-                "total_ascent_m": lap_msg.get_value("total_ascent"),
-                "total_descent_m": lap_msg.get_value("total_descent"),
+                "total_ascent_m": field_value(lap_msg, "total_ascent"),
+                "total_descent_m": field_value(lap_msg, "total_descent"),
                 "intensity": lap_msg.get_value("intensity"),
                 "sport": sport_name(lap_msg.get_value("sport")) or session_sport,
             }
         )
 
     _fill_lap_averages(raw_laps, samples)
+    if session.get_value("sub_sport") == "treadmill":
+        # An incline sensor's own lap ascent (NPE Runn) can be off — lap totals adding up to
+        # twice the session's — so each lap climbs what its stretch did at the incline.
+        for raw in raw_laps:
+            climbed = samples.treadmill_climb(raw["utc_start"], raw["duration_s"]) if raw["utc_start"] else None
+            if climbed is not None:
+                raw["total_ascent_m"], raw["total_descent_m"] = climbed, 0.0
     raw_laps = _merge_autolap_splits(raw_laps)
     if session.get_value("sub_sport") == "lap_swimming" and len(sessions) == 1:
         raw_laps = _split_pool_laps(raw_laps, fitfile, session.get_value("pool_length"), samples, offset)
@@ -166,6 +173,7 @@ class _Samples:
         self.fitfile = fitfile
         self._times: list[datetime] | None = None
         self._values: list[tuple] = []
+        self._climb: list[tuple] = []  # (distance, incline %, altitude) per record
 
     def _load(self) -> None:
         if self._times is not None:
@@ -174,10 +182,35 @@ class _Samples:
         for record in self.fitfile.get_messages("record"):
             timestamp = record.get_value("timestamp")
             if timestamp is not None:
-                rows.append((timestamp.replace(tzinfo=None), record.get_value("heart_rate"), record.get_value("power")))
+                altitude = record.get_value("enhanced_altitude")
+                rows.append((timestamp.replace(tzinfo=None), record.get_value("heart_rate"), record.get_value("power"),
+                             record.get_value("distance"), _incline(record), altitude if altitude is not None else record.get_value("altitude")))
         rows.sort(key=lambda row: row[0])
         self._times = [row[0] for row in rows]
-        self._values = [row[1:] for row in rows]
+        self._values = [row[1:3] for row in rows]
+        self._climb = [row[3:] for row in rows]
+
+    def treadmill_climb(self, utc_start: datetime, duration_s: float) -> float | None:
+        """Metres climbed at the treadmill's incline (incline x distance, as
+        _treadmill_elevation) from `utc_start` for `duration_s` seconds; None when the
+        recording has no incline readings, or an altitude of its own."""
+        self._load()
+        if not any(c[1] is not None for c in self._climb) or any(c[2] is not None for c in self._climb):
+            return None
+        start = utc_start.replace(tzinfo=None)
+        lo = bisect_left(self._times, start)
+        hi = bisect_left(self._times, start + timedelta(seconds=duration_s))
+        incline = next((c[1] for c in reversed(self._climb[:lo + 1]) if c[1] is not None), 0.0)
+        last = next((c[0] for c in reversed(self._climb[:lo]) if c[0] is not None), None)
+        climbed = 0.0
+        for distance, reading, _ in self._climb[lo:hi]:
+            if reading is not None:
+                incline = reading
+            if distance is not None:
+                if last is not None and distance > last:
+                    climbed += (distance - last) * incline / 100
+                last = distance
+        return climbed
 
     def all(self) -> list[tuple]:
         self._load()
@@ -233,7 +266,7 @@ def _multisport_summary(sessions: list, activity_id: str, name: str, start_time_
         if s.get_value("avg_heart_rate") is not None
     ]
     hr_time = sum(t for _, t in hr_weighted)
-    ascents = [s.get_value("total_ascent") for s in sessions if s.get_value("total_ascent") is not None]
+    ascents = [field_value(s, "total_ascent") for s in sessions if field_value(s, "total_ascent") is not None]
     return ActivitySummary(
         activity_id=activity_id,
         name=name,
@@ -408,6 +441,44 @@ def _distance_at(points: list[tuple[datetime, float]], t: datetime) -> float:
     return points[-1][1]
 
 
+def field_value(message, name: str):
+    """A field's value, falling back to a developer field of the same name when the native
+    one is empty: the NPE Runn's Connect IQ field writes a treadmill lap's and session's
+    ascent and descent that way, beside the watch's own (empty) ones."""
+    for field in message.fields:
+        if field.name == name and field.value is not None:
+            return field.value
+    return None
+
+
+def _incline(rec) -> float | None:
+    """A treadmill incline sensor's reading in % — a developer field named after it (NPE
+    Runn: "inclineRunn"). The native 'grade' field is left out: bike computers record it
+    outdoors, where the altitude already says it."""
+    for field in rec.fields:
+        if "incline" in field.name.lower() and isinstance(field.value, (int, float)):
+            return float(field.value)
+    return None
+
+
+def _treadmill_elevation(records: list[RecordPoint]) -> None:
+    """An elevation profile climbed at the treadmill's incline (incline x belt distance,
+    from 0 m), for a recording with incline readings and no altitude of its own — so a
+    treadmill run's ascent, grade-adjusted pace and climbs reflect the incline it was run
+    at, like an outdoor run's."""
+    if not any(r.incline_pct is not None for r in records) or any(r.altitude_m is not None for r in records):
+        return
+    altitude, incline, last_distance = 0.0, 0.0, None
+    for rec in records:
+        if rec.incline_pct is not None:
+            incline = rec.incline_pct
+        if rec.distance_m is not None:
+            if last_distance is not None and rec.distance_m > last_distance:
+                altitude += (rec.distance_m - last_distance) * incline / 100
+            last_distance = rec.distance_m
+        rec.altitude_m = altitude
+
+
 def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
     """Extract the per-record (typically per-second) raw data stream from a FIT file.
 
@@ -450,8 +521,10 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
                 vertical_oscillation_mm=rec.get_value("vertical_oscillation"),
                 vertical_ratio_pct=rec.get_value("vertical_ratio"),
                 step_length_mm=rec.get_value("step_length"),
+                incline_pct=_incline(rec),
             )
         )
+    _treadmill_elevation(records)
 
     if records and all(r.distance_m is None for r in records):
         points = _pool_length_distance_points(fitfile)
@@ -462,10 +535,10 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
 
 
 # Bump whenever parse_records() output changes, so stale caches are rebuilt rather than reused.
-RECORDS_CACHE_VERSION = 2
+RECORDS_CACHE_VERSION = 3
 _CACHED_FIELDS = (
     "distance_m", "heart_rate", "power", "speed_mps", "lat", "lon", "altitude_m",
-    "cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm",
+    "cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct",
 )
 FOOT_SPORTS = ("running", "walking", "hiking", "trail_running")
 _EPOCH = datetime(1970, 1, 1)
@@ -731,6 +804,7 @@ def _lerp_record(prev: RecordPoint, nxt: RecordPoint, frac: float) -> RecordPoin
         lat=lerp(prev.lat, nxt.lat),
         lon=lerp(prev.lon, nxt.lon),
         altitude_m=lerp(prev.altitude_m, nxt.altitude_m),
+        incline_pct=lerp(prev.incline_pct, nxt.incline_pct),
     )
 
 

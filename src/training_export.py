@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 import climbs
 import coaching
 import fit_parser
+import intervals
 import metrics
 import notes
 import services
@@ -26,7 +27,7 @@ import training_load as tl
 from models import ActivitySummary, Lap, format_speed_or_pace
 
 FORMAT = "training_analyze/export"
-VERSION = 5
+VERSION = 6
 # What can be exported: 0 = this week so far (Monday to today), else that many complete
 # Monday-Sunday weeks ending last Sunday.
 CHOICES = (0, 1, 4, 12, 24)
@@ -38,7 +39,13 @@ UNITS = {
     "pace": "m:ss per km (running/hiking), per 100 m (swimming); km/h for cycling",
     "tss": "training stress score (100 = one hour at threshold)",
     "age": "whole years, from the birth year only",
-    "laps": "an activity's structure: the device's own laps (auto-lap / lap button / workout steps) in order, 'interval' = marked by the user as a work interval",
+    "laps": "an activity's structure: the device's own laps (auto-lap / lap button / workout steps) in order, 'interval' = marked by the user as a work interval, "
+            "'interval_no' = which of the activity's 'intervals' it belongs to",
+    "intervals": "an activity's work intervals as the athlete marked them, one row each: marked laps next to each other are ONE interval "
+                 "(e.g. a 1.2 km effort over four 300 m auto-laps, or a progression 2 km + 2 km) and 'laps' names them ('5-8'); "
+                 "figures are over the whole interval, the laps' own figures are in 'laps'",
+    "incline_pct": "treadmill incline from the treadmill's incline sensor (NPE Runn); on such runs elevation, ascent and gap_pace come from it "
+                   "(the belt climbs incline x distance), not from GPS or a barometer",
     "paused_s": "time within a lap / split / activity spent stopped (no movement, power or cadence for 10 s or more) or not recording; pace, HR, power and NP are over the moving time",
     # "splits": see splits_help() — the sizes are settings
     "climbs": "an activity's uphill stretches found on its elevation profile: rides >= 500 m and +20 m, runs/hikes >= 150 m and +10 m, "
@@ -215,7 +222,7 @@ MIN_SPLITS_PER_LAP = 1.5
 MIN_LAST_SPLIT = 0.3
 # Columns of a lap / split, per kind of sport (laps carry the same keys as objects).
 FOOT_COLUMNS = (
-    "split", "start_local", "duration_s", "paused_s", "distance_m", "pace", "gap_pace", "avg_hr", "min_hr", "max_hr",
+    "split", "start_local", "duration_s", "paused_s", "distance_m", "pace", "gap_pace", "incline_pct", "avg_hr", "min_hr", "max_hr",
     "avg_power_w", "np_w", "cadence_spm", "ground_contact_ms", "vertical_oscillation_mm",
     "vertical_ratio_pct", "step_length_m", "ascent_m", "descent_m",
 )
@@ -248,6 +255,7 @@ def _segment(segment: Lap, sport: str, records: list) -> dict:
         "distance_m": _r(segment.distance_m),
         ("pace" if foot else "speed"): _pace_text(speed, sport),
         "gap_pace": _pace_text(stats.get("gap_speed_mps"), "running") if foot else None,
+        "incline_pct": _r(stats.get("incline_pct")) if foot else None,
         "avg_hr": _r(hr, 0), "min_hr": stats.get("min_hr"), "max_hr": stats.get("max_hr"),
         "avg_power_w": _r(power, 0), "np_w": _r(stats.get("np_w"), 0),
         ("cadence_spm" if foot else "cadence_rpm"): _r(stats.get("cadence"), 0),
@@ -320,6 +328,33 @@ def splits_help(splits: dict[str, tuple[str, float] | None]) -> str:
 def _lap_tree(a: ActivitySummary, laps: list[Lap], records: list, splits_by_sport: dict) -> list[dict]:
     offset = fit_parser.load_utc_offset(a.activity_id, a.start_time_local) if records else None
     return [_lap_node(lap, a.sport, records, offset, splits_by_sport) for lap in laps]
+
+
+INTERVAL_COLUMNS = ("interval", "laps", "start_local", "duration_s", "distance_m", "pace_or_speed", "gap_pace", "incline_pct",
+                    "avg_hr", "max_hr", "avg_power_w", "np_w", "cadence", "ascent_m")
+
+
+def _intervals_table(a: ActivitySummary, found: list[intervals.Interval], lap_nodes: list[dict], records: list) -> dict:
+    """The marked intervals (adjacent marked laps joined, see intervals.py) as a table, each
+    over its whole stretch of the record stream; numbers the lap nodes' 'interval_no'."""
+    offset = fit_parser.load_utc_offset(a.activity_id, a.start_time_local) if records else None
+    numbers = {lap.lap_index: n for n, interval in enumerate(found, start=1) for lap in interval.phases}
+    for node in lap_nodes:
+        if node.get("lap") in numbers and node.get("interval"):
+            node["interval_no"] = numbers[node["lap"]]
+    rows = []
+    for n, interval in enumerate(found, start=1):
+        lap = interval.lap
+        sport = lap.sport or a.sport
+        values = _segment(lap, sport, fit_parser.lap_record_slice(records, lap, offset) if offset is not None else [])
+        rows.append([
+            n, intervals.label(interval.phases).replace(intervals.DASH, "-"), values["start_local"], values["duration_s"],
+            values["distance_m"], values.get("pace") or values.get("speed"), values.get("gap_pace"), values.get("incline_pct"),
+            values["avg_hr"], values["max_hr"], values["avg_power_w"], values["np_w"],
+            values.get("cadence_spm") or values.get("cadence_rpm"), values["ascent_m"],
+        ])
+    keep = [i for i, c in enumerate(INTERVAL_COLUMNS) if any(row[i] is not None for row in rows)]
+    return {"columns": [INTERVAL_COLUMNS[i] for i in keep], "rows": [[row[i] for i in keep] for row in rows]}
 
 
 def _zones(zones) -> list[dict]:
@@ -471,9 +506,10 @@ def _activity(a: ActivitySummary, item: tl.WeekItem, ctx: _Context) -> dict:
     sets = storage.load_exercise_sets(a.activity_id) if services.is_strength(a) else None
     if sets:
         out["strength_sets"] = _sets_table(sets)
-    intervals = [lap for lap in laps if lap.is_interval]
-    if intervals:
-        out["marked_intervals"] = len(intervals)
+    found = intervals.of_laps(laps)
+    if found:
+        out["marked_intervals"] = len(found)
+        out["intervals"] = _intervals_table(a, found, out["laps"], records)
     zones = storage.load_zones(a.activity_id)
     if zones:
         hr, power = zones

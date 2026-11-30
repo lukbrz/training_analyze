@@ -59,6 +59,7 @@ from web_common import (
     ROW_EVENT_ARGS,
     Frame,
     State,
+    leave,
     axis_style,
     chart_panel,
     copy,
@@ -238,11 +239,8 @@ def main_page() -> None:
 
         with ui.dialog() as dialog, ui.card().classes("ta-card p-6"):
             ui.html(escape(
-                "Add TrainingPeaks Virtual recordings that never came through Garmin Connect "
-                "(deleted there as duplicates) to the rides they were recorded beside.\n\n"
-                "Upload TrainingPeaks' workout files export (.zip) or TPV's .fit / .fit.gz files, "
-                "and the .gpx of any custom route you rode in TPV (it names the rides on it), "
-                f"or put them in {storage.IMPORT_DIR} — then Import."
+                f"{tpv_import.IMPORT_PROMPT}\n\nUpload the files here (they are kept in {storage.IMPORT_DIR} "
+                "on the server), then press Import."
             )).classes("ta-pre")
             ui.upload(on_upload=save, multiple=True, auto_upload=True).props('accept=".zip,.fit,.gz,.gpx" flat bordered').classes("w-full")
             files = ui.label("").classes("ta-status")
@@ -340,11 +338,11 @@ def settings_page() -> None:
             notify(str(e), "warning")
             return
         notify(f"Settings saved to {storage.SETTINGS_PATH}")
-        ui.navigate.back()
+        leave()
 
     with ui.row().classes("gap-2 mt-4"):
         ui.button("Save", on_click=save)
-        ui.button("Cancel", on_click=ui.navigate.back).props("outline")
+        ui.button("Cancel", on_click=leave).props("outline")
     frame.bind_back()
 
 
@@ -553,7 +551,7 @@ def laps_page(activity_id: str) -> None:
             await refresh_side_map(0, fit=True)
         if session.records is not None:
             with applog.timed(f"{what}: advanced metrics", page_log):
-                extra = display.activity_metric_stats(await run.io_bound(session.advanced_metrics), session.pause_stat())
+                extra = display.activity_metric_stats(await run.io_bound(session.advanced_metrics), session.pause_stat(), session.incline_stat())
             if extra:
                 with metrics_area:
                     stat_tiles(extra)
@@ -713,7 +711,7 @@ def laps_page(activity_id: str) -> None:
         if tabs.value != laps_tab and tabs.value != "Laps":
             tabs.set_value(laps_tab)
         else:
-            ui.navigate.back()
+            leave()
 
     frame.bind_back(go_back)
     frame.bind("m", "Mark interval", toggle_interval)
@@ -844,7 +842,7 @@ def routes_page() -> None:
 def leaderboard_page(route_id: str, highlight: str = "") -> None:
     route = next((r for r in storage.load_routes() if r.route_id == route_id), None)
     frame = Frame(f"Leaderboard — {route.name}" if route else "Route not found")
-    frame.bind_back(lambda: back() if route else ui.navigate.back())
+    frame.bind_back(lambda: back() if route else leave())
     if route is None:
         return
     state = {"board": None, "kind": "loops", "best_only": False, "marked": set()}
@@ -911,7 +909,7 @@ def leaderboard_page(route_id: str, highlight: str = "") -> None:
             compare_area.set_visibility(False)
             table.set_visibility(True)
         else:
-            ui.navigate.back()
+            leave()
 
     table.on("rowDoubleClicked", lambda e: open_row(e.args["data"]["_row"]), args=ROW_EVENT_ARGS)
     open_on_tap(table, open_row)

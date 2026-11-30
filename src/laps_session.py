@@ -1,8 +1,9 @@
 """The laps view's state and operations, independent of any UI. The view is one list in
 three sections:
 
-- INTERVALS — every marked lap, whichever section it was marked in, in time order, each
-  followed by its phase splits ("2.1", "2.2", ...);
+- INTERVALS — the marked laps, whichever section they were marked in, in time order, each
+  followed by its phase splits ("2.1", "2.2", ...). Marked laps next to each other (5, 6, 7)
+  are one interval ("5–7", see intervals.py) with those laps as its phases;
 - LAPS — the device's own laps, or a whole-activity split by distance/time when one is set;
 - PHYSICAL — repeated course loops detected from GPS (in the background on open).
 
@@ -16,6 +17,7 @@ from datetime import timedelta
 import climbs
 import display
 import fit_parser
+import intervals
 import metrics
 import notes
 import services
@@ -72,7 +74,7 @@ LatLon = tuple[float, float]
 
 # Copied with the laps table but not shown in it: cadence (steps/min on foot, rpm on a bike)
 # and ground contact time.
-COPY_EXTRA_COLUMNS = ("Cadence", "GCT ms", "Grade %", "Max grade %", "VAM m/h", "W/kg")
+COPY_EXTRA_COLUMNS = ("Cadence", "GCT ms", "Incline %", "Grade %", "Max grade %", "VAM m/h", "W/kg")
 
 
 @dataclass
@@ -123,6 +125,7 @@ class LapsSession:
         # moved the row it acted on), or None to keep the cursor where it is.
         self.cursor_hint: int | None = None
         self._rows: list[LapRow] = []
+        self._joined: dict[int, list[Lap]] = {}  # id(joined interval's lap) -> its laps (last rows())
 
     # --- what to display ---------------------------------------------------------
 
@@ -154,8 +157,13 @@ class LapsSession:
         marked = [(source, lap) for source, laps in self._sources() for lap in laps if lap.is_interval]
         return sorted(marked, key=lambda m: m[1].start_time_local)
 
+    def found_intervals(self) -> list[intervals.Interval]:
+        """The marked laps as intervals: adjacent marked laps joined (intervals.group)."""
+        return intervals.group(self._marked())
+
     def marked_laps(self) -> list[Lap]:
-        return [lap for _, lap in self._marked()]
+        """One lap per interval — adjacent marked laps combined into one."""
+        return [interval.lap for interval in self.found_intervals()]
 
     def summary_text(self) -> str:
         device_laps = storage.load_laps(self.activity.activity_id) if self.multisport else []
@@ -178,35 +186,50 @@ class LapsSession:
         return LapRow(values, "header", section)
 
     def _lap_rows(self, section: str, laps: list[tuple[str, Lap]], label) -> list[LapRow]:
-        """A section's lap rows; the Total column runs from the section's start (phase rows
-        continue from their interval's start)."""
+        """A section's lap rows; the Total column runs from the section's start."""
         rows = []
         total = 0.0
         for source, lap in laps:
-            lap_start_total = total
             total += lap.duration_s
             rows.append(LapRow(
                 display.lap_row(lap, label(source, lap), self.activity.sport, self.multisport, lap.is_interval, total),
                 "interval" if lap.is_interval else "plain", section, lap, source,
             ))
-            if section != "intervals":
-                continue
-            phase_total = lap_start_total
-            for number, phase in enumerate(self.interval_splits.get((source, lap.lap_index), []), start=1):
-                phase_total += phase.duration_s
+        return rows
+
+    def _interval_rows(self, found: list[intervals.Interval], label) -> list[LapRow]:
+        """The INTERVALS section: each interval, then its phases — its phase split when one
+        is set (v), else, for joined laps, the laps themselves."""
+        rows = []
+        total = 0.0
+        for interval in found:
+            lap, source = interval.lap, interval.source
+            start_total = total
+            total += lap.duration_s
+            rows.append(LapRow(
+                display.lap_row(lap, label(source, lap), self.activity.sport, self.multisport, True, total),
+                "interval", "intervals", lap, source,
+            ))
+            phases = self.interval_splits.get((source, lap.lap_index)) or (interval.phases if interval.joined else [])
+            for number, phase in enumerate(phases, start=1):
+                start_total += phase.duration_s
                 rows.append(LapRow(
-                    display.lap_row(phase, f"  {label(source, lap)}.{number}", self.activity.sport, self.multisport, True, phase_total),
-                    "phase", section, phase, source,
+                    display.lap_row(phase, f"  {label(source, lap)}.{number}", self.activity.sport, self.multisport, True, start_total),
+                    "phase", "intervals", phase, source,
                 ))
+        self._joined = {id(i.lap): i.phases for i in found if i.joined}
         return rows
 
     def rows(self) -> list[LapRow]:
         """The displayed rows: a header, then the laps, of each section. With the
         interval-only filter on, only the INTERVALS section is shown."""
-        marked = self._marked()
-        rows = [self._header("intervals", "INTERVALS", f"{len(marked)} marked" if marked else "none — m marks a lap")]
+        found = self.found_intervals()
+        joined = sum(len(i.phases) for i in found if i.joined)
+        note = (f"{len(found)} interval{'s' if len(found) != 1 else ''}" + (f" ({joined} adjacent laps joined)" if joined else "")
+                if found else "none — m marks a lap; adjacent marked laps make one interval")
+        rows = [self._header("intervals", "INTERVALS", note)]
         virtual = {OTHER_DEVICE + r.activity_id for r in self.other_recordings if r.virtual}
-        rows += self._lap_rows("intervals", marked, lambda source, lap: _interval_label(source, lap, source in virtual))
+        rows += self._interval_rows(found, lambda source, lap: _interval_label(source, lap, source in virtual))
         if not self.show_intervals_only:
             source = SPLIT if self.split_laps is not None else DEVICE
             rows.append(self._header("laps", "LAPS", self.split_name or self.primary_name))
@@ -271,13 +294,14 @@ class LapsSession:
             records = []
         rows = []
         for row in self._rows:
-            extra = ("", "")
+            extra = ("", "", "")
             if row.lap is not None and records:
                 sport = row.lap.sport or self.activity.sport
                 stretch = fit_parser.lap_record_slice(records, row.lap, self.utc_offset)
                 if len(stretch) > 1:
                     stats = metrics.segment_stats(stretch, foot=sport in fit_parser.FOOT_SPORTS)
                     extra = tuple(f"{stats[key]:.0f}" if stats.get(key) else "" for key in ("cadence", "ground_contact_ms"))
+                    extra += (f"{stats['incline_pct']:.1f}" if stats.get("incline_pct") is not None else "",)
             climb, stats = self.climb_info.get(id(row.lap), (None, None)) if row.lap is not None else (None, None)
             extra += _climb_cells(climb, stats)
             rows.append((*row.values, *extra))
@@ -347,12 +371,17 @@ class LapsSession:
         row = self._rows[row_index]
         if row.kind == "header":
             return
-        if row.kind == "phase":
+        if row.kind == "phase" and not row.lap.is_interval:
             raise LapsError("Mark the parent lap, not a phase split")
         lap = row.lap
-        lap.is_interval = not lap.is_interval
-        if not lap.is_interval:
-            self.interval_splits.pop((row.source, lap.lap_index), None)
+        members = self._joined.get(id(lap))
+        if members is not None:  # a joined interval: unmark all its laps
+            for member in members:
+                member.is_interval = False
+        else:  # a lap (or one lap of a joined interval, shown as its phase)
+            lap.is_interval = not lap.is_interval
+        # Joining or splitting intervals renumbers them: their phase splits no longer fit.
+        self._drop_phases(row.source)
         if row.source == DEVICE:
             storage.save_laps(self.activity.activity_id, self.device_laps)
         elif row.source.startswith(OTHER_DEVICE):
@@ -368,13 +397,13 @@ class LapsSession:
 
     def split_intervals(self, text: str) -> str:
         """Split every marked lap into phases (default 300 m); returns a status message."""
-        marked = self._marked()
-        if not marked:
+        found = self.found_intervals()
+        if not found:
             raise LapsError("Mark at least one interval (m) before splitting it into phases")
         parsed = self.parse_split(text, default=("distance", DEFAULT_INTERVAL_SPLIT_M))
         records = self.ensure_records()
         self.interval_splits = {}
-        for source, lap in marked:
+        for source, lap in ((i.source, i.lap) for i in found):
             lap_records = fit_parser.lap_record_slice(records, lap, self.utc_offset)
             if lap_records:
                 phases = self._split_records(lap_records, *parsed)
@@ -434,11 +463,11 @@ class LapsSession:
             self.climb_laps = []
 
     def histogram_phases(self) -> list[Lap]:
-        """Interval phase-splits when present (the finer view), else the marked intervals,
-        else the LAPS section."""
+        """Interval phase-splits when present (the finer view), else the marked laps (each
+        lap of a joined interval on its own), else the LAPS section."""
         phases = (
             [p for phases in self.interval_splits.values() for p in phases]
-            or self.marked_laps()
+            or [lap for _, lap in self._marked()]
             or list(self.current_laps)
         )
         if not phases:
@@ -486,6 +515,10 @@ class LapsSession:
             return None
         elapsed = (records[-1].timestamp_utc - records[0].timestamp_utc).total_seconds()
         return display.pause_stat(fit_parser.pauses(records), elapsed, self.utc_offset or timedelta())
+
+    def incline_stat(self) -> display.Stat | None:
+        """A treadmill run's incline tile; records must be loaded."""
+        return display.incline_stat(self.records or [])
 
     def compare_inputs(self) -> tuple[list[Lap], list[fit_parser.RecordPoint], timedelta]:
         marked = self.marked_laps()

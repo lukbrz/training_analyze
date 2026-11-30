@@ -96,7 +96,7 @@ GEO_FIELDS = ("distance_m", "speed_mps", "lat", "lon", "altitude_m")
 
 
 # Fields merged like HR/power: the primary's value, else the first other stream's.
-EXTRA_FIELDS = ("cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm")
+EXTRA_FIELDS = ("cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct")
 
 
 def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = None) -> list[RecordPoint]:

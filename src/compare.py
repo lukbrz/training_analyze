@@ -150,7 +150,7 @@ def interval_charts(
 
 
 def interval_labels(laps: list[Lap]) -> list[str]:
-    return [f"Lap {lap.lap_index}" for lap in laps]
+    return [f"Lap {lap.label or lap.lap_index}" for lap in laps]
 
 
 # --- Leaderboard efforts along the distance ---------------------------------------------------
