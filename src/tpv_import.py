@@ -51,7 +51,7 @@ import training_load as tl
 from models import ActivitySummary, Route
 
 ID_PREFIX = "tpv-"  # imported recordings' activity ids (Garmin's are numbers)
-FILE_ID_PREFIX = "file-"  # ...and other imported FIT files'
+FILE_ID_PREFIX = services.IMPORTED_PREFIX  # ...and other imported FIT files'
 IMPORT_PROMPT = (
     "Add recordings that never came through Garmin Connect: TrainingPeaks Virtual rides "
     "(TrainingPeaks' workout files export .zip, or TPV's .fit / .fit.gz), any other app's or "
@@ -79,6 +79,7 @@ class ImportReport:
     unreadable: list[str] = field(default_factory=list)
     routes: list[str] = field(default_factory=list)  # custom routes read from GPX files
     named: int = 0  # recordings named after a custom route they follow
+    attached: int = 0  # imported recordings left on their own, now in the activity recorded beside them
 
     def message(self) -> str:
         extras = []
@@ -86,12 +87,14 @@ class ImportReport:
             extras.append(f"custom route{'s' if len(self.routes) > 1 else ''} {', '.join(self.routes)} from GPX")
         if self.named:
             extras.append(f"{_count(self.named, 'TPV ride')} named after {'it' if len(self.routes) == 1 else 'a custom route'}")
+        if self.attached:
+            extras.append(f"{_count(self.attached, 'imported recording')} moved into the activity recorded beside it")
         if self.averages:
             extras.append(f"average HR/power worked out for {_count(self.averages, 'TPV ride')}")
         if self.unreadable:
             extras.append(f"{_count(len(self.unreadable), 'file')} unreadable")
         if not self.files:
-            if self.routes or self.named:
+            if self.routes or self.named or self.attached:
                 return "Import: " + ", ".join(extras)
             return f"No .zip, .fit, .fit.gz or .gpx files in {storage.IMPORT_DIR}" + "".join(f"; {e}" for e in extras)
         parts = [f"recording added to {_count(len(self.imported), 'activity', 'activities')} recorded beside it"] if self.imported else []
@@ -354,14 +357,19 @@ def _import(paths: list[Path], progress: services.Progress) -> ImportReport:
             activities.append(summary)
             added.append(recording_id)
 
-    if merged or added:
+    # (Merging also folds an imported recording left on its own into the activity it was
+    # recorded beside, see services._attach_imported — so importing again repairs that.)
+    if merged or added or any(a.activity_id.startswith(FILE_ID_PREFIX) for a in activities):
+        before = set(storage.load_merge_ledger())
         activities, _ = services.merge_duplicates(
             activities, recompute_existing=False, routes_list=routes_list,
             rebuild={ride_id for _, ride_id, _ in merged}, progress=progress,
         )
+        ledger = storage.load_merge_ledger()
+        report.attached = len(set(ledger) - before - {recording_id for recording_id, _, _ in merged})
     named = _name_by_custom_routes(activities, ledger, names, routes_list, progress)
     report.named = len(named)
-    if merged or added or named:
+    if merged or added or named or report.attached:
         services.name_tpv_routes(activities, routes_list)
         storage.save_index(last_synced_date, activities)
         _forget_regions([ride_id for _, ride_id, _ in merged] + named)
@@ -389,52 +397,35 @@ def _import_other(name: str, fit: bytes, found: Header, report: ImportReport, ac
                   ledger: dict[str, str], utc_starts: dict[str, datetime | None], routes_list: list[Route],
                   merged: list[tuple[str, str, float]], added: list[str], progress: services.Progress) -> None:
     """Import a FIT file that isn't TPV's (see the module docstring): into the activity of
-    its sport recorded beside it — started within MATCH_WINDOW, sharing MIN_OVERLAP of the
-    shorter — else as an activity of its own. Appends to `merged` / `added` like TPV's."""
+    its sport recorded beside it (services.recorded_beside: sharing at least half the
+    shorter's time, wherever it starts), else as an activity of its own. Appends to
+    `merged` / `added` like TPV's."""
     start = found.start_utc
     recording_id = f"{FILE_ID_PREFIX}{start:%Y%m%d-%H%M%S}"
     if recording_id in ledger or any(a.activity_id == recording_id for a in activities):
         report.present += 1
         return
-    nearby = []
-    for activity in activities:
-        try:
-            local = datetime.fromisoformat(activity.start_time_local)
-        except ValueError:
-            continue
-        if abs(local - start) > MAX_UTC_OFFSET + MATCH_WINDOW:
-            continue
-        if activity.activity_id not in utc_starts:
-            utc_starts[activity.activity_id] = _utc_start(activity)
-        utc = utc_starts[activity.activity_id]
-        if utc is not None and abs(utc - start) <= MATCH_WINDOW:
-            nearby.append(activity)
-    # The same file synced from Garmin (or imported before under another name)?
-    for activity in nearby:
-        copies = [activity.activity_id] + [s for s, p in ledger.items() if p == activity.activity_id]
-        if any(storage.has_fit(c) and file_key(storage.fit_path(c).read_bytes()) == found.file_key for c in copies):
-            report.present += 1
-            return
-    offset = found.offset
-    if nearby:
-        offset = datetime.fromisoformat(nearby[0].start_time_local) - utc_starts[nearby[0].activity_id]
-    if offset is None:
-        offset = start.replace(tzinfo=timezone.utc).astimezone().utcoffset() or timedelta(0)
-    progress(f"Importing {name} ({start + offset:%Y-%m-%d %H:%M})...")
+    offset = found.offset if found.offset is not None else start.replace(tzinfo=timezone.utc).astimezone().utcoffset() or timedelta(0)
     try:
         recorder = fit_parser.recording_name(fit)
         summary, laps = fit_parser.parse(fit, recording_id, recorder, f"{start + offset:%Y-%m-%d %H:%M:%S}")
     except ValueError:
         report.unreadable.append(name)
         return
-    family = tl.sport_family(summary.sport)
-    activity, best = None, 0.0
-    for candidate in nearby:
-        if tl.sport_family(candidate.sport) != family:
-            continue
-        overlap = _overlap_s(start, summary.duration_s, utc_starts[candidate.activity_id], candidate.duration_s)
-        if overlap >= MIN_OVERLAP * min(summary.duration_s, candidate.duration_s) and overlap > best:
-            activity, best = candidate, overlap
+    visible = [a for a in activities if a.activity_id not in ledger]
+    shared = services.overlapping(start, summary.duration_s, visible)
+    # The same file synced from Garmin (or imported before under another name)?
+    for activity, _ in shared:
+        copies = [activity.activity_id] + [s for s, p in ledger.items() if p == activity.activity_id]
+        if any(storage.has_fit(c) and file_key(storage.fit_path(c).read_bytes()) == found.file_key for c in copies):
+            report.present += 1
+            return
+    if shared:  # local time as the activity recorded beside it has it
+        span = services.utc_span(shared[0][0])
+        offset = datetime.fromisoformat(shared[0][0].start_time_local) - span[0]
+        summary.start_time_local = f"{start + offset:%Y-%m-%d %H:%M:%S}"
+    progress(f"Importing {name} ({summary.start_time_local[:16]})...")
+    activity = services.recorded_beside(start, summary.duration_s, summary.sport, visible)
     storage.save_fit(recording_id, fit)
     storage.save_laps(recording_id, laps)
     if activity is not None:

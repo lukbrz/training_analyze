@@ -680,12 +680,30 @@ def sub_sport(fit_bytes: bytes) -> str | None:
     return sport.get_value("sub_sport") if sport is not None else None
 
 
+VIRTUAL_APP_NAME = "Virtual app"
+
+
+def _posing_as_garmin(fit_bytes: bytes) -> bool:
+    """Whether a file says Garmin made it but no Garmin device did: real ones write a
+    file_creator (and device_info) message before their first record; an app that signs its
+    files as an Edge 1030 for Garmin Connect to accept them (RideCave) writes neither."""
+    for message in fitparse.FitFile(fit_bytes, check_crc=False).get_messages():
+        if message.name in ("file_creator", "device_info"):
+            return False
+        if message.name == "record":
+            return True
+    return False
+
+
 def recording_name(fit_bytes: bytes) -> str:
     """What recorded a FIT file, for telling one recording of a session from another:
-    "Edge 1040", "TrainingPeaks Virtual"... (from its file_id message, the first one)."""
+    "Edge 1040", "TrainingPeaks Virtual"... (from its file_id message, the first one);
+    VIRTUAL_APP_NAME for an app's file posing as a Garmin device's."""
     file_id = next(fitparse.FitFile(fit_bytes).get_messages("file_id"), None)
     if file_id is None:
         return "recording"
+    if file_id.get_value("manufacturer") == "garmin" and _posing_as_garmin(fit_bytes):
+        return VIRTUAL_APP_NAME
     name = file_id.get_value("product_name") or file_id.get_value("garmin_product") or file_id.get_value("manufacturer")
     if isinstance(name, str):
         return name if any(c.isupper() for c in name) else name.replace("_", " ").title()
@@ -698,7 +716,7 @@ def virtual_software(fit_bytes: bytes) -> bool:
     course's distance (a bike computer's is its trainer estimate)."""
     file_id = next(fitparse.FitFile(fit_bytes, check_crc=False).get_messages("file_id"), None)
     maker = file_id.get_value("manufacturer") if file_id is not None else None
-    return maker is not None and maker != "garmin"
+    return maker is not None and (maker != "garmin" or _posing_as_garmin(fit_bytes))
 
 
 def pause_mask(records: list[RecordPoint]) -> list[bool]:

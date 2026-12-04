@@ -2,6 +2,7 @@
 to Garmin, storage and the parsers, and report progress through a plain callback, so no UI
 code lives here and no front end re-implements them."""
 
+import dataclasses
 import os
 import re
 import threading
@@ -29,7 +30,7 @@ import storage
 import tpv
 import training_load as tl
 import workouts
-from models import ActivitySummary, Lap, Route
+from models import ActivitySummary, Lap, RecordPoint, Route
 
 Progress = Callable[[str], None]
 
@@ -548,6 +549,96 @@ def assign_route(activity_id: str, fit_bytes: bytes | None, sport: str, routes_l
     return route.route_id
 
 
+IMPORTED_PREFIX = "file-"  # FIT files imported by hand (tpv_import), not synced from Garmin
+MIN_IMPORT_OVERLAP = 0.5  # an imported recording joins an activity sharing this much of the shorter
+
+
+def utc_span(activity: ActivitySummary) -> tuple[datetime, datetime] | None:
+    """When an activity was recorded, in UTC (None without a readable FIT file)."""
+    if not storage.has_fit(activity.activity_id):
+        return None
+    try:
+        start = datetime.fromisoformat(activity.start_time_local) - fit_parser.load_utc_offset(activity.activity_id, activity.start_time_local)
+    except (ValueError, OSError):
+        return None
+    return start, start + timedelta(seconds=activity.duration_s)
+
+
+def overlapping(start_utc: datetime, duration_s: float, activities: list[ActivitySummary]) -> list[tuple[ActivitySummary, float]]:
+    """(activity, seconds shared) of the activities recorded at the same time as a recording
+    from `start_utc` lasting `duration_s`, most shared first."""
+    end_utc = start_utc + timedelta(seconds=duration_s)
+    out = []
+    for activity in activities:
+        try:  # cheap pre-filter on local time (a day either way covers any time zone)
+            local = datetime.fromisoformat(activity.start_time_local)
+        except ValueError:
+            continue
+        if local > end_utc + timedelta(days=1) or local + timedelta(seconds=activity.duration_s) < start_utc - timedelta(days=1):
+            continue
+        span = utc_span(activity)
+        if span is None:
+            continue
+        shared = (min(end_utc, span[1]) - max(start_utc, span[0])).total_seconds()
+        if shared > 0:
+            out.append((activity, shared))
+    return sorted(out, key=lambda pair: -pair[1])
+
+
+def recorded_beside(start_utc: datetime, duration_s: float, sport: str, activities: list[ActivitySummary]) -> ActivitySummary | None:
+    """The activity of the same sport a recording was made beside: the one it shares the most
+    time with, at least MIN_IMPORT_OVERLAP of the shorter of the two — wherever in it the
+    recording falls (RideCave writes one file per race, all inside one long bike-computer
+    session)."""
+    family = tl.sport_family(sport)
+    for activity, shared in overlapping(start_utc, duration_s, activities):
+        if tl.sport_family(activity.sport) == family and shared >= MIN_IMPORT_OVERLAP * min(duration_s, activity.duration_s):
+            return activity
+    return None
+
+
+def _attach_imported(visible: list[ActivitySummary], ledger: dict[str, str]) -> set[str]:
+    """Fold imported recordings left as activities of their own into the activity recorded
+    beside them, when there is one now (it came later from Garmin, or an older import missed
+    it); returns the activities that got one."""
+    attached = set()
+    others = [a for a in visible if not a.activity_id.startswith(IMPORTED_PREFIX)]
+    for imported in (a for a in visible if a.activity_id.startswith(IMPORTED_PREFIX)):
+        span = utc_span(imported)
+        found = recorded_beside(span[0], imported.duration_s, imported.sport, others) if span else None
+        if found is not None:
+            ledger[imported.activity_id] = found.activity_id
+            attached.add(found.activity_id)
+    return attached
+
+
+def _chain(streams: list[list[RecordPoint]], summaries: list[ActivitySummary]) -> tuple[list[RecordPoint], ActivitySummary]:
+    """One stream (and summary) out of an app's recordings made one after another inside
+    one session (RideCave: a file per race), each counting its distance from 0: distances
+    continue from the previous one's last."""
+    order = sorted(range(len(streams)), key=lambda i: streams[i][0].timestamp_utc)
+    chained, offset = [], 0.0
+    for i in order:
+        last = offset
+        for rec in streams[i]:
+            moved = dataclasses.replace(rec, distance_m=rec.distance_m + offset if rec.distance_m is not None else None)
+            chained.append(moved)
+            last = moved.distance_m if moved.distance_m is not None else last
+        offset = last
+    duration = sum(s.duration_s for s in summaries)
+    ascents = [s.total_ascent_m for s in summaries if s.total_ascent_m is not None]
+    summary = dataclasses.replace(
+        summaries[order[0]], distance_m=offset, duration_s=duration,
+        avg_speed_mps=offset / duration if duration else None, total_ascent_m=sum(ascents) if ascents else None,
+    )
+    return chained, summary
+
+
+def _one_after_another(streams: list[list[RecordPoint]]) -> bool:
+    spans = sorted((s[0].timestamp_utc, s[-1].timestamp_utc) for s in streams if s)
+    return len(spans) == len(streams) and all(b[0] >= a[1] - timedelta(seconds=5) for a, b in zip(spans, spans[1:]))
+
+
 def merge_duplicates(
     activities: list[ActivitySummary], recompute_existing: bool, routes_list: list[Route] | None = None,
     rebuild: set[str] = frozenset(), progress: Progress = lambda _: None,
@@ -571,7 +662,11 @@ def merge_duplicates(
     visible = [a for a in activities if a.activity_id not in ledger]
 
     newly_merged = 0
-    new_primaries: set[str] = set()
+    new_primaries: set[str] = _attach_imported(visible, ledger)
+    if new_primaries:
+        storage.save_merge_ledger(ledger)
+        newly_merged += len(new_primaries)
+        visible = [a for a in visible if a.activity_id not in ledger]
     for a, b in dedupe.find_duplicate_pairs(visible):
         primary, secondary = dedupe.choose_primary(a, b)
         if secondary.activity_id in ledger:
@@ -609,6 +704,7 @@ def merge_duplicates(
                 geo_source, geo_rank = 0, 1 + fit_parser.virtual_software(primary_fit)
 
         secondary_summaries = []
+        app_recordings: list[tuple[int, int, ActivitySummary]] = []  # (rank, stream index, summary)
         for secondary_id in secondary_ids:
             if not storage.has_fit(secondary_id):
                 continue
@@ -622,8 +718,17 @@ def merge_duplicates(
             )
             secondary_summaries.append(secondary_summary)
             rank = 1 + fit_parser.virtual_software(secondary_fit_bytes) if secondary_summary.virtual else 0
+            if rank:
+                app_recordings.append((rank, len(streams) - 1, secondary_summary))
             if rank > geo_rank:
                 geo_source, geo_rank, geo_summary = len(streams) - 1, rank, secondary_summary
+        # Several of the best kind, one after another (RideCave's races within one Edge
+        # session): their distances chained into one geo stream.
+        best = [r for r in app_recordings if r[0] == geo_rank and r[1] != 0]
+        if len(best) > 1 and _one_after_another([streams[i] for _, i, _ in best]):
+            chained, geo_summary = _chain([streams[i] for _, i, _ in best], [s for _, _, s in best])
+            streams.append(chained)
+            geo_source = len(streams) - 1
 
         if len(streams) >= 2:
             merged_records = dedupe.merge_records(streams, geo_source)
