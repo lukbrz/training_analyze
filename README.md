@@ -137,8 +137,9 @@ Marks on the watch's laps are saved. Marks on a split, on physical laps or on cl
 | `h` | Phase time/pace/power histograms |
 | `c` | Compare intervals |
 | `z` | HR and power zones |
-| `w` | Power: the ride's power metrics, and the power meter compared with the trainer (see below) |
+| `w` | Power: a ride's power metrics, and the power meter compared with the trainer (see below) |
 | `g` | Full-size map (desktop and web apps) |
+| `M` | Web app: hide or show the map beside the laps (the map button above it does the same). Drag the bar between the laps and the map to resize them; the web app remembers both |
 | `t` | Strength sets: exercise, reps, weight, volume and rest of each set (strength sessions) |
 | `n` | Note for the coach: how the session felt, what went wrong… It shows under the activity and goes into the training export as the session's `athlete_note` |
 | `y` | Copy the table |

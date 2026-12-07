@@ -381,8 +381,9 @@ def laps_page(activity_id: str) -> None:
     session = LapsSession(activity)
     state = {"rows": [], "map_mode": "speed_mps", "x": "time", "value": "absolute", "smooth": compare.DEFAULT_SMOOTHING_S, "speed_note": None}
 
-    with ui.row().classes("items-center gap-2"):
-        ui.html(f"<span style='color:{SPORT_COLORS.get(activity.sport, COLORS['fg'])}; font-weight:600'>{activity.sport}</span>")
+    ui.query("body").classes("ta-dense")
+    with frame.info:  # in the header, beside the activity's name
+        ui.html(f"<span style='color:{SPORT_COLORS.get(activity.sport, COLORS['fg'])}; font-weight:600'>· {activity.sport}</span>")
         ui.label(f"·  {activity.start_time_local.replace('T', ' ')[:16]}").classes("ta-status")
         route_label = ui.label("").classes("ta-status")
         rename_button = ui.button(icon="edit", on_click=lambda: rename_route()).props("flat dense round size=sm").tooltip("Rename this route (e)")
@@ -434,7 +435,7 @@ def laps_page(activity_id: str) -> None:
     show_route()
     show_note()
     stat_tiles(display.activity_stats(activity))
-    metrics_area = ui.column().classes("w-full")  # filled once the record stream is loaded
+    metrics_area = ui.column().classes("w-full gap-0")  # filled once the record stream is loaded
     if session.multisport:
         with ui.row().classes("w-full gap-3 ta-tiles"):
             for name, sport, stats in display.leg_stats(storage.load_laps(activity_id)):
@@ -444,13 +445,13 @@ def laps_page(activity_id: str) -> None:
                 )
                 ui.html(f"<div class='val' style='font-size:1.1rem; color:{SPORT_COLORS.get(sport, COLORS['fg'])}'>{name}</div>{lines}").classes("ta-tile")
 
-    with ui.tabs().classes("w-full").props("active-color=primary indicator-color=primary align=left") as tabs:
+    with ui.tabs().classes("w-full").props("dense active-color=primary indicator-color=primary align=left") as tabs:
         laps_tab = ui.tab("Laps")
         map_tab = ui.tab("Map (g)")
         phases_tab = ui.tab("Phases (h)")
         compare_tab = ui.tab("Compare (c)")
         zones_tab = ui.tab("Zones (z)")
-        power_tab = ui.tab("Power (w)") if activity.avg_power or training_load.sport_family(activity.sport) == "cycling" else None
+        power_tab = ui.tab("Power (w)") if training_load.sport_family(activity.sport) == "cycling" else None
         sets_tab = ui.tab("Sets (t)") if services.is_strength(activity) else None
     # A gym session opens on its sets; everything else on its laps.
     with ui.tab_panels(tabs, value=sets_tab or laps_tab).classes("w-full").style("background: transparent"):
@@ -461,16 +462,23 @@ def laps_page(activity_id: str) -> None:
                 ui.button("Split intervals (i)", on_click=lambda: split_intervals()).props("outline")
                 filter_button = ui.button("Interval only (f)", on_click=lambda: toggle_filter()).props("outline")
                 ui.button("Reset", on_click=lambda: run_op(session.reset)).props("outline")
+                with ui.button(icon="map", on_click=lambda: toggle_side_map()).props("flat dense round") as map_toggle:
+                    map_tip = ui.tooltip("")
             # The table only needs part of the width: the rest shows the track, with the selected
-            # row's lap highlighted (g opens the big map tab).
-            with ui.row().classes("w-full no-wrap gap-3 ta-split"):
-                table = grid(session.columns, [], height="calc(100vh - 470px)", row_style=LAP_ROW_STYLE).style("flex: 3 1 0").classes("ta-table")
-                side_map = ui.leaflet(center=(52.0, 19.0), zoom=13).style("flex: 2 1 0; height: calc(100vh - 470px)").classes("ta-map")
+            # row's lap highlighted (g opens the big map tab). The bar between them drags, and
+            # M hides the map; both are remembered (per browser).
+            prefs = app.storage.user
+            splitter = ui.splitter(value=prefs.get("laps_split", 60), limits=(25, 85)).classes("w-full ta-splitter ta-fill")
+            with splitter.before:
+                table = grid(session.columns, [], height="100%", row_style=LAP_ROW_STYLE).classes("ta-table")
+            with splitter.after:
+                side_map = ui.leaflet(center=(52.0, 19.0), zoom=13).classes("ta-map").style("height: 100%; width: calc(100% - 6px); margin-left: 6px")
+            splitter.on_value_change(lambda e: prefs.update(laps_split=round(e.value, 1)))
             interval_area = ui.column().classes("w-full")
         with ui.tab_panel(map_tab).classes("p-0 gap-2"):
             with ui.row().classes("items-center gap-2"):
                 map_buttons = {attr: ui.button(f"{text} ({key})", on_click=lambda a=attr: draw_map(a)).props("outline") for key, text, attr in MAP_MODES}
-            leaflet = ui.leaflet(center=(52.0, 19.0), zoom=13).classes("w-full ta-map").style("height: calc(100vh - 420px)")
+            leaflet = ui.leaflet(center=(52.0, 19.0), zoom=13).classes("w-full ta-map ta-fill").style("height: calc(100vh - 420px)")
             map_legend = ui.html("")
         with ui.tab_panel(phases_tab).classes("p-0"):
             phases_area = ui.column().classes("w-full gap-2")
@@ -491,6 +499,15 @@ def laps_page(activity_id: str) -> None:
         if sets_tab is not None:
             with ui.tab_panel(sets_tab).classes("p-0"):
                 sets_area = ui.column().classes("w-full gap-2")
+
+    def show_side_map(shown: bool) -> None:
+        splitter.classes(remove="ta-nomap") if shown else splitter.classes("ta-nomap")
+        map_toggle.props(f"color={'primary' if shown else 'grey'}")
+        map_tip.set_text("Hide the map (M)" if shown else "Show the map (M)")
+
+    def toggle_side_map() -> None:
+        prefs["laps_map"] = not prefs.get("laps_map", True)
+        show_side_map(prefs["laps_map"])
 
     def rebuild(keep_row: int | None = None) -> None:
         state["rows"] = session.rows()
@@ -559,7 +576,7 @@ def laps_page(activity_id: str) -> None:
                                                       session.incline_stat(), await run.io_bound(session.power_stats))
             if extra:
                 with metrics_area:
-                    stat_tiles(extra)
+                    stat_tiles(extra, small=True)
         if not session.auto_detect:
             rebuild(await selected_row(table))  # (the CLIMBS section, found with the records)
             return
@@ -714,7 +731,7 @@ def laps_page(activity_id: str) -> None:
 
     async def show_power() -> None:
         if power_tab is None:
-            notify("No power data in this activity", "warning")
+            notify("No ride power in this activity (power metrics are for rides)", "warning")
             return
         state["power_loaded"] = True
         tabs.set_value(power_tab)
@@ -728,7 +745,7 @@ def laps_page(activity_id: str) -> None:
             status.set_text(f"Couldn't compute power metrics: {e}")
             return
         if report is None:
-            status.set_text("No power data in this activity")
+            status.set_text("No ride power in this activity (power metrics are for rides)")
             return
         status.delete()
         with power_area:
@@ -754,12 +771,15 @@ def laps_page(activity_id: str) -> None:
     frame.bind_back(go_back)
     frame.bind("m", "Mark interval", toggle_interval)
     frame.bind("z", "Zones", show_zones)
-    frame.bind("t", "Strength sets", show_sets)
-    frame.bind("w", "Power", show_power)
+    # Keys for what this activity has only, so the footer stays on one line.
+    if sets_tab is not None:
+        frame.bind("t", "Strength sets", show_sets)
     if power_tab is not None:  # clicking the tab loads it too
+        frame.bind("w", "Power", show_power)
         tabs.on_value_change(lambda e: show_power() if e.value in (power_tab, "Power (w)") and not state.get("power_loaded") else None)
-    frame.bind("b", "Route leaderboard", lambda: open_leaderboard())
-    frame.bind("e", "Rename route", rename_route)
+    if activity.route_id is not None:
+        frame.bind("b", "Route leaderboard", lambda: open_leaderboard())
+        frame.bind("e", "Rename route", rename_route)
     frame.bind("n", "Note for coach", edit_note)
     if sets_tab is not None:  # clicking the tab loads it too, not only the t key
         tabs.on_value_change(lambda e: show_sets() if e.value in (sets_tab, "Sets (t)") and not state.get("sets_loaded") else None)
@@ -769,8 +789,9 @@ def laps_page(activity_id: str) -> None:
     frame.bind("p", "Re-detect loops", physical_laps)
     frame.bind("i", "Split intervals", split_intervals)
     frame.bind("f", "Interval-only", toggle_filter)
-    frame.bind("h", "Phase time/pace/power", show_phases)
+    frame.bind("h", "Phases", show_phases)
     frame.bind("g", "Map", draw_map)
+    frame.bind("M", "Side map", toggle_side_map, shown_key="M")
     for key, text, attr in MAP_MODES:
         frame.keys[key] = lambda a=attr: draw_map(a) if tabs.value in (map_tab, "Map (g)") else None
     frame.bind("y", "Copy table", lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"))
@@ -782,6 +803,8 @@ def laps_page(activity_id: str) -> None:
         "copy": lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"),
     })
     on_row_change(table, lambda row: set_selected(side_map, session.lap_coords(session.row_lap(row))))
+    show_side_map(prefs.get("laps_map", True))
+    tabs.on_value_change(lambda: ui.run_javascript("document.dispatchEvent(new Event('ta-fill'))"))
     rebuild(0)
     ui.timer(0.2, initial_load, once=True)
     if sets_tab is not None:

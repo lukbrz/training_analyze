@@ -656,7 +656,7 @@ class LapsPage(Page):
             return
         report = self.session.power_report()
         if report is None:
-            self.notify("No power data in this activity", "warning")
+            self.notify("No ride power in this activity (power metrics are for rides)", "warning")
             return
         self.window_.push(PowerPage(self.window_, self.activity, report))
 

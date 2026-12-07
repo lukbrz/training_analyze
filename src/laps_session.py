@@ -24,6 +24,7 @@ import power
 import services
 import settings
 import storage
+import training_load
 from models import ActivitySummary, Lap, format_split_value, parse_split_value
 
 DEFAULT_INTERVAL_SPLIT_M = 300.0
@@ -524,7 +525,10 @@ class LapsSession:
 
     def power_report(self) -> "power.PowerReport | None":
         """The ride's power metrics and, with both sources, the power meter against the
-        trainer (lap by lap over the device laps); records must be loaded. None without power."""
+        trainer (lap by lap over the device laps); records must be loaded. None without power,
+        and for anything but a ride: running power isn't comparable with the cycling FTP."""
+        if training_load.sport_family(self.activity.sport) != "cycling":
+            return None
         if self._power is None:
             records = self.records or []
             laps = power.lap_slices(storage.load_laps(self.activity.activity_id), records, self.utc_offset or timedelta())

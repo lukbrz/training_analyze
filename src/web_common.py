@@ -54,6 +54,30 @@ body {{ background: {COLORS['bg']}; color: {COLORS['fg']}; }}
 .leaflet-tooltip.lap-label {{ background: {COLORS['fg']}; color: {COLORS['bg_dark']}; border: none; border-radius: 9px;
               font-weight: 700; font-size: 10px; padding: 0 5px; box-shadow: none; }}
 .ta-tiles {{ flex-wrap: nowrap; }}
+/* Smaller tiles, for a second row of figures under the main ones: one line each, the hint
+   cut short (its full text in the tooltip). */
+.ta-tiles-small {{ gap: 8px !important; }}
+.ta-tiles-small .ta-tile {{ padding: 5px 12px; min-width: 0; border-radius: 10px; }}
+.ta-tiles-small .ta-tile .cap {{ font-size: 0.62rem; }}
+.ta-tiles-small .ta-tile .val {{ font-size: 1.1rem; }}
+.ta-tiles-small .ta-tile .unit {{ font-size: 0.75rem; }}
+.ta-tiles-small .ta-tile .hint {{ font-size: 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+/* Pages that fill the window (ta-dense on the body): less space between the parts. */
+.ta-dense .nicegui-content {{ gap: 8px; padding: 8px 14px; }}
+.ta-dense .ta-tile {{ padding: 6px 14px; }}
+.ta-dense .ta-tile .val {{ font-size: 1.4rem; }}
+.ta-dense .ta-tiles {{ gap: 8px; }}
+.q-header .ta-info {{ color: {COLORS['comment']}; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+/* Footer key chips: small enough that a page's keys fit on one line. */
+.q-footer .ta-chip {{ font-size: 0.8rem; padding: 0 3px; min-height: 26px; }}
+.q-footer .ta-chip .cap {{ padding: 0 5px; margin-right: 4px; }}
+/* A table | map splitter: the bar between them can be dragged; with ta-nomap the map is hidden. */
+.ta-splitter > .q-splitter__separator {{ width: 8px; background: transparent; }}
+.ta-splitter > .q-splitter__separator::after {{ content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
+              background: {COLORS['border']}; border-radius: 1px; }}
+.ta-splitter > .q-splitter__separator:hover::after {{ background: {COLORS['accent']}; }}
+.ta-splitter.ta-nomap > .q-splitter__before {{ width: 100% !important; }}
+.ta-splitter.ta-nomap > .q-splitter__separator, .ta-splitter.ta-nomap > .q-splitter__after {{ display: none; }}
 .ta-phone-only {{ display: none !important; }}
 /* Phones: no keyboard, so the actions move from the key footer into a menu button; rows
    that sit side by side (table | map) stack; toolbars and tiles wrap. */
@@ -66,6 +90,10 @@ body {{ background: {COLORS['bg']}; color: {COLORS['fg']}; }}
     .ta-wrap {{ flex-wrap: wrap !important; }}
     .ta-split {{ flex-wrap: wrap !important; }}
     .ta-split > * {{ flex: 1 1 100% !important; min-width: 0; }}
+    .ta-splitter {{ flex-direction: column !important; height: auto !important; }}
+    .ta-splitter > .q-splitter__panel {{ width: 100% !important; }}
+    .ta-splitter > .q-splitter__separator {{ display: none; }}
+    .q-header .ta-info {{ display: none; }}
     .ta-map {{ height: 45vh !important; }}
     .ta-table {{ height: 55vh !important; }}
     .ta-week-title {{ flex-basis: 100%; order: -1; }}
@@ -119,6 +147,43 @@ window.addEventListener("load", () => setTimeout(() => {
 </script>
 """
 
+# Elements with class ta-fill take the window's height left below them (above the footer),
+# however tall the page's parts above have become (tiles loading, a footer on two lines),
+# less what follows it, so a table's last row and its scroll bar stay in view. Maps inside get told they resized.
+# Not on phones: there the page scrolls and the CSS sets the heights.
+FILL_JS = f"""
+<script>
+(() => {{
+  const phone = matchMedia("(max-width: {PHONE_MAX_WIDTH}px)");
+  const maps = new ResizeObserver(entries => entries.forEach(e => getElement(e.target.id.slice(1))?.map?.invalidateSize()));
+  const seen = new WeakSet();
+  const fit = () => {{
+    const footer = document.querySelector(".q-footer");
+    const below = footer && getComputedStyle(footer).display !== "none" ? footer.offsetHeight : 0;
+    document.querySelectorAll(".ta-fill").forEach(el => {{
+      if (phone.matches) {{ el.style.height = ""; return; }}
+      if (!el.offsetParent) return;  // (on a tab that isn't shown)
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      let after = 0;  // what follows it on the page (a summary line...) stays in view too
+      for (let n = el.nextElementSibling; n; n = n.nextElementSibling) after += n.offsetHeight + 8;
+      el.style.height = Math.max(+(el.dataset.minHeight || 280), window.innerHeight - below - top - after - 10) + "px";
+    }});
+    document.querySelectorAll(".ta-map").forEach(el => {{ if (!seen.has(el)) {{ seen.add(el); maps.observe(el); }} }});
+  }};
+  const watch = new ResizeObserver(() => requestAnimationFrame(fit));
+  const start = () => {{
+    watch.observe(document.body);
+    const footer = document.querySelector(".q-footer");
+    if (footer) watch.observe(footer);
+    window.addEventListener("resize", fit);
+    document.addEventListener("ta-fill", () => {{ fit(); setTimeout(fit, 400); }});  // (after a tab's switch-over)
+    fit();
+  }};
+  document.readyState === "loading" ? document.addEventListener("DOMContentLoaded", start) : start();
+}})();
+</script>
+"""
+
 QUIET_EVENTS = {"key"}  # the Frame logs its keys itself, by name
 
 
@@ -160,7 +225,7 @@ class Frame:
         ui.dark_mode(True)
         ui.colors(primary=COLORS["accent"], positive=COLORS["green"], negative=COLORS["red"], warning=COLORS["yellow"])
         ui.add_css(CSS)
-        ui.add_body_html(STRIP_KEY_HINTS_JS + BROWSER_TIMING_JS)
+        ui.add_body_html(STRIP_KEY_HINTS_JS + BROWSER_TIMING_JS + FILL_JS)
         ui.page_title(f"{title} · {APP_TITLE}")
         self.page = title
         with ui.header().classes("items-center px-4 py-2 no-wrap"):
@@ -168,6 +233,8 @@ class Frame:
             ui.link(APP_TITLE, "/").classes("ta-title no-underline")
             ui.label("·").classes("ta-status ta-dot")
             self.title = ui.label(title).classes("text-lg font-semibold ellipsis")
+            # A page's own details beside its title (e.g. an activity's sport and date).
+            self.info = ui.row().classes("items-center gap-2 no-wrap ta-info")
         with ui.footer().classes("px-3 py-1"):
             self.footer = ui.row().classes("gap-1 items-center")
         with ui.page_sticky("bottom-right", x_offset=16, y_offset=16).classes("ta-phone-only"):
@@ -233,11 +300,13 @@ def notify(message: str, severity: str = "information") -> None:
               position="bottom-right")
 
 
-def stat_tiles(stats) -> None:
-    with ui.row().classes("w-full gap-3 ta-tiles"):
+def stat_tiles(stats, small: bool = False) -> None:
+    """A row of figure tiles; `small` for a second row under the main figures."""
+    with ui.row().classes("w-full gap-3 ta-tiles" + (" ta-tiles-small" if small else "")):
         for stat in stats:
             color = COLORS.get(stat.color, COLORS["fg"]) if stat.color else COLORS["fg"]
-            hint = f"<div class='hint'>{stat.hint}</div>" if stat.hint else ""
+            tip = escape(stat.hint or "").replace('"', "&quot;")
+            hint = f'<div class="hint" title="{tip}">{stat.hint}</div>' if stat.hint else ""
             ui.html(
                 f"<div class='cap'>{stat.label}</div>"
                 f"<div><span class='val' style='color:{color}'>{stat.value}</span><span class='unit'>{stat.unit}</span></div>{hint}"
@@ -278,11 +347,11 @@ def row_context_menu(table, menu_for_row: Callable[[int], list], handlers: dict[
     row, with its key — each runs the same function as the key."""
     # The grid renders no child elements, so the menu hangs off an invisible wrapper around
     # it (display: contents keeps the page layout as it was).
-    parent = table.parent_slot.parent
-    index = parent.default_slot.children.index(table)
-    with parent:
+    slot = table.parent_slot  # (a splitter's panel is a named slot, not the default one)
+    index = slot.children.index(table)
+    with slot:
         wrapper = ui.element("div").style("display: contents")
-    wrapper.move(parent, target_index=index)
+    wrapper.move(slot.parent, target_index=index, target_slot=slot.name)
     table.move(wrapper)
     with wrapper:
         menu = ui.context_menu().props("touch-position")

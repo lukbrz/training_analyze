@@ -870,7 +870,7 @@ class LapsScreen(ContextMenuMixin, Screen):
             return
         report = self.session.power_report()
         if report is None:
-            self.notify("No power data in this activity", severity="warning")
+            self.notify("No ride power in this activity (power metrics are for rides)", severity="warning")
             return
         self.app.push_screen(PowerScreen(self.activity, report))
 
