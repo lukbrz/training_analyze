@@ -9,7 +9,7 @@ import fitparse.records
 
 import pool_swim
 import storage
-from models import ActivitySummary, Lap, RecordPoint, sport_name
+from models import POWER_FIELDS, ActivitySummary, Lap, RecordPoint, sport_name
 
 
 def _tolerate_empty_fields() -> None:
@@ -479,16 +479,111 @@ def _treadmill_elevation(records: list[RecordPoint]) -> None:
         rec.altitude_m = altitude
 
 
+# Device types (FIT device_info) of a bike's power meter and of a smart trainer: ANT+ names
+# and numbers (files without the source type give the bare number), and Bluetooth names.
+POWER_METER_TYPES = {"bike_power", 11}
+TRAINER_TYPES = {"fitness_equipment", 17, "bike_trainer"}
+
+
+def _power_source(devices: list[dict], app_recording: bool) -> str | None:
+    """Where a recording's own 'power' comes from: "meter" when a power meter other than the
+    trainer is connected (a bike computer takes power from it), "trainer" when only a smart
+    trainer is, or for a virtual-riding app's recording that lists no devices (RideCave);
+    None when the file doesn't say (an outdoor ride's power is the meter's anyway)."""
+    def kind(d: dict):
+        return d.get("antplus_device_type") or d.get("ble_device_type") or d.get("device_type")
+
+    trainer_makers = {d.get("manufacturer") for d in devices if kind(d) in TRAINER_TYPES}
+    if any(kind(d) in POWER_METER_TYPES and d.get("manufacturer") not in trainer_makers for d in devices):
+        return "meter"
+    if trainer_makers or (app_recording and not devices):
+        return "trainer"
+    return None
+
+
+# Developer fields naming the power's source (lower case, without spaces/underscores).
+TRAINER_POWER_FIELDS = {"trainerpower"}
+METER_POWER_FIELDS = {"powermeterpower", "pmpower"}
+
+
+def _dev_power(rec) -> tuple[float | None, float | None]:
+    """(power meter, trainer) watts from developer fields that name their source —
+    TrainingPeaks Virtual writes "Powermeter Power" and "Trainer Power" beside its 'power'."""
+    meter = trainer = None
+    for field in rec.fields:
+        name = field.name.lower().replace(" ", "").replace("_", "")
+        if not isinstance(field.value, (int, float)):
+            continue
+        if name in TRAINER_POWER_FIELDS:
+            trainer = float(field.value)
+        elif name in METER_POWER_FIELDS:
+            meter = float(field.value)
+    return meter, trainer
+
+
+def _balance_left(value) -> float | None:
+    """FIT left_right_balance -> the left leg's share in %. The top bit says the figure is the
+    right pedal's; without it the side is unknown (TrainingPeaks Virtual writes a constant 50
+    that way), which is no balance at all."""
+    if not isinstance(value, int) or value == 0xFF or not value & 0x80:
+        return None
+    return 100.0 - (value & 0x7F)
+
+
+def _angles(value) -> tuple[float | None, float | None]:
+    if isinstance(value, (tuple, list)) and len(value) >= 2:
+        return value[0], value[1]
+    return None, None
+
+
+def _standing_spans(events: list[tuple[datetime, str]]) -> list[tuple[datetime, datetime]]:
+    """Out-of-the-saddle stretches from rider-position events: from the transition to
+    standing until the transition back (or 'seated'), counted only when the computer saw the
+    rider actually standing in between — like its own time-standing total."""
+    spans, start, stood = [], None, False
+    for ts, position in events:
+        if position in ("transition_to_standing", "standing") and start is None:
+            start, stood = ts, position == "standing"
+        elif position == "standing":
+            stood = True
+        elif position in ("transition_to_seated", "seated") and start is not None:
+            if stood:
+                spans.append((start, ts))
+            start, stood = None, False
+    return spans
+
+
+def _apply_standing(records: list[RecordPoint], spans: list[tuple[datetime, datetime]]) -> None:
+    if not spans:
+        return
+    i = 0
+    for rec in records:
+        while i < len(spans) and spans[i][1] <= rec.timestamp_utc:
+            i += 1
+        rec.standing = 1.0 if i < len(spans) and spans[i][0] <= rec.timestamp_utc else 0.0
+
+
 def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
     """Extract the per-record (typically per-second) raw data stream from a FIT file.
 
     Pool swims get a synthesized `distance_m` from their per-length data, so splitting by
-    distance and interval phase-splitting work on them like on any other activity.
+    distance and interval phase-splitting work on them like on any other activity. Power is
+    also filed under its source (power meter or trainer, see _power_source) with the power
+    meter's cycling dynamics, rider position and the bike computer's W' balance.
     """
     fitfile = fitparse.FitFile(fit_bytes)
     session_sport = sport_name(next((m.get_value("sport") for m in fitfile.get_messages("session")), None))
     records = []
-    for rec in fitfile.get_messages("record"):
+    devices: list[dict] = []
+    positions: list[tuple[datetime, str]] = []
+    for rec in fitfile.get_messages(("record", "device_info", "event")):
+        if rec.name == "device_info":
+            devices.append({f.name: f.value for f in rec.fields})
+            continue
+        if rec.name == "event":
+            if rec.get_value("event") == "rider_position_change" and rec.get_value("timestamp") is not None:
+                positions.append((rec.get_value("timestamp").replace(tzinfo=None), rec.get_value("rider_position")))
+            continue
         timestamp = rec.get_value("timestamp")
         if timestamp is None:
             continue
@@ -524,7 +619,36 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
                 incline_pct=_incline(rec),
             )
         )
+        point = records[-1]
+        point.power_meter, point.power_trainer = _dev_power(rec)
+        point.balance_left_pct = _balance_left(rec.get_value("left_right_balance"))
+        point.pco_left_mm, point.pco_right_mm = rec.get_value("left_pco"), rec.get_value("right_pco")
+        point.phase_left_start, point.phase_left_end = _angles(rec.get_value("left_power_phase"))
+        point.phase_right_start, point.phase_right_end = _angles(rec.get_value("right_power_phase"))
+        point.peak_left_start, point.peak_left_end = _angles(rec.get_value("left_power_phase_peak"))
+        point.peak_right_start, point.peak_right_end = _angles(rec.get_value("right_power_phase_peak"))
+        wbal = field_value(rec, "wprime_bal")
+        point.wbal_kj = float(wbal) if isinstance(wbal, (int, float)) else None
+    if records and records[0].wbal_kj == 0:
+        records[0].wbal_kj = None  # (written before the computer has a figure)
     _treadmill_elevation(records)
+    _apply_standing(records, _standing_spans(positions))
+    virtual = any(m.get_value("sub_sport") == "virtual_activity" for m in fitfile.get_messages(("sport", "session")))
+    source = _power_source(devices, virtual)
+    paired = [p for p in records if p.power_meter is not None and p.power_trainer is not None]
+    if source == "trainer" or (paired and sum(p.power_meter == p.power_trainer for p in paired) >= 0.95 * len(paired)):
+        # TrainingPeaks Virtual's "Powermeter Power" is whatever it paired as the power meter —
+        # the trainer's own power broadcast when no other meter is connected (same reading).
+        for point in records:
+            point.power_meter = None
+    if source is not None:
+        channel = "power_meter" if source == "meter" else "power_trainer"
+        for point in records:
+            if getattr(point, channel) is None and point.power is not None:
+                setattr(point, channel, float(point.power))
+    for point in records:  # the power meter is the reference wherever it recorded (see power.py)
+        if point.power_meter is not None:
+            point.power = point.power_meter
 
     if records and all(r.distance_m is None for r in records):
         points = _pool_length_distance_points(fitfile)
@@ -535,10 +659,11 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
 
 
 # Bump whenever parse_records() output changes, so stale caches are rebuilt rather than reused.
-RECORDS_CACHE_VERSION = 3
+RECORDS_CACHE_VERSION = 4
 _CACHED_FIELDS = (
     "distance_m", "heart_rate", "power", "speed_mps", "lat", "lon", "altitude_m",
     "cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct",
+    *POWER_FIELDS,
 )
 FOOT_SPORTS = ("running", "walking", "hiking", "trail_running")
 _EPOCH = datetime(1970, 1, 1)
@@ -568,7 +693,9 @@ def _encode_stream(records: list[RecordPoint], session_start_utc: datetime | Non
     nan = float("nan")
     columns = {"timestamp": array("d", ((r.timestamp_utc - _EPOCH).total_seconds() for r in records)).tobytes()}
     for name in _CACHED_FIELDS:
-        columns[name] = array("d", (nan if (v := getattr(r, name)) is None else float(v) for r in records)).tobytes()
+        # A column with no value at all (most of them, on most activities) isn't stored.
+        if name == "heart_rate" or any(getattr(r, name) is not None for r in records):
+            columns[name] = array("d", (nan if (v := getattr(r, name)) is None else float(v) for r in records)).tobytes()
     return {"session_start_utc": session_start_utc, "columns": columns}
 
 
@@ -579,7 +706,7 @@ def _decode_stream(payload: dict) -> list[RecordPoint]:
         values.frombytes(raw)
         columns[name] = values
     heart_rates = [None if math.isnan(v) else int(v) for v in columns["heart_rate"]]
-    other = {name: [None if math.isnan(v) else v for v in columns[name]] for name in _CACHED_FIELDS if name != "heart_rate"}
+    other = {name: [None if math.isnan(v) else v for v in columns[name]] for name in _CACHED_FIELDS if name != "heart_rate" and name in columns}
     return [
         RecordPoint(
             timestamp_utc=_EPOCH + timedelta(seconds=ts),
@@ -823,6 +950,9 @@ def _lerp_record(prev: RecordPoint, nxt: RecordPoint, frac: float) -> RecordPoin
         lon=lerp(prev.lon, nxt.lon),
         altitude_m=lerp(prev.altitude_m, nxt.altitude_m),
         incline_pct=lerp(prev.incline_pct, nxt.incline_pct),
+        power_meter=lerp(prev.power_meter, nxt.power_meter),
+        power_trainer=lerp(prev.power_trainer, nxt.power_trainer),
+        wbal_kj=lerp(prev.wbal_kj, nxt.wbal_kj),
     )
 
 

@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 
 import fit_parser
 import notes
+import power
 import services
 import settings
 import training_load
@@ -737,10 +738,10 @@ def incline_stat(records) -> Stat | None:
                 f"{min(inclines):g}–{max(inclines):g}% on the treadmill{climbed}")
 
 
-def activity_metric_stats(m, pause: Stat | None = None, incline: Stat | None = None) -> list[Stat]:
-    """Moving time (when paused) / treadmill incline / efficiency factor / aerobic
-    decoupling tiles (see metrics.ActivityMetrics); empty when none applies."""
-    stats = [s for s in (pause, incline) if s]
+def activity_metric_stats(m, pause: Stat | None = None, incline: Stat | None = None, power: list[Stat] = ()) -> list[Stat]:
+    """Moving time (when paused) / treadmill incline / power (power_stats) / efficiency
+    factor / aerobic decoupling tiles (see metrics.ActivityMetrics); empty when none applies."""
+    stats = [s for s in (pause, incline) if s] + list(power)
     if m.efficiency_factor is not None:
         stats.append(Stat("Efficiency factor", f"{m.efficiency_factor:.2f}", m.ef_basis, "accent", "output per heartbeat"))
     if m.decoupling_pct is not None:
@@ -749,11 +750,184 @@ def activity_metric_stats(m, pause: Stat | None = None, incline: Stat | None = N
     return stats
 
 
-def activity_metrics_text(m, pause: Stat | None = None, incline: Stat | None = None) -> str:
+def activity_metrics_text(m, pause: Stat | None = None, incline: Stat | None = None, power: list[Stat] = ()) -> str:
     return "  |  ".join(
         f"{s.label}: {s.value} {s.unit}".rstrip() + (f" ({s.hint})" if s is pause or s is incline else "")
-        for s in activity_metric_stats(m, pause, incline)
+        for s in activity_metric_stats(m, pause, incline, power)
     )
+
+
+# --- Power (see power.py) -------------------------------------------------------------------
+
+POWER_METRIC_COLUMNS = ("Metric", "Value", "Note")
+PEAK_COLUMNS = ("Duration", "Power", "W/kg", "% FTP")
+PEAK_COMPARE_COLUMNS = ("Metric", "Power meter", "Trainer", "Δ W", "Δ %")
+BAND_COLUMNS = ("Intensity", "Time", "Power meter", "Trainer", "Δ W", "Δ %")
+LAP_POWER_COLUMNS = ("Lap", "Time", "Power meter", "Trainer", "Δ W", "Δ %")
+
+
+@dataclass
+class Table:
+    title: str
+    columns: tuple[str, ...]
+    rows: list[tuple[str, ...]]
+
+
+def _w(watts: float | None) -> str:
+    return f"{watts:.0f} W" if watts is not None else "–"
+
+
+def _angle_span(span) -> str:
+    return f"{span[0]:.0f}°→{span[1]:.0f}° ({power.arc(span):.0f}°)" if span else "–"
+
+
+def power_stats(rep) -> list[Stat]:
+    """The ride's headline power tiles: NP, TSS, work, W/kg and — with both sources — the
+    trainer against the power meter."""
+    if rep is None:
+        return []
+    m = rep.main
+    stats = []
+    if m.np_w:
+        parts = [f"IF {m.intensity:.2f}" if m.intensity else "", f"VI {m.vi:.2f}" if m.vi else ""]
+        stats.append(Stat("Normalized power", f"{m.np_w:.0f}", "W", "magenta", " · ".join(p for p in parts if p)))
+    if m.tss is not None:
+        source = f" · {rep.source}" if rep.source != "unknown" else ""
+        stats.append(Stat("TSS (power)", f"{m.tss:.0f}", "", "accent", f"FTP {m.ftp:.0f} W{source}"))
+    stats.append(Stat("Work", f"{m.work_kj:.0f}", "kJ", "", f"avg {m.avg_w:.0f} W moving"))
+    if m.weight_kg:
+        stats.append(Stat("W/kg", f"{m.per_kg(m.np_w or m.avg_w):.2f}", "NP" if m.np_w else "avg", "",
+                          f"{m.weight_kg:.1f} kg · 20 min {m.per_kg(m.peaks[1200]):.2f}" if 1200 in m.peaks else f"{m.weight_kg:.1f} kg"))
+    c = rep.comparison
+    if c is not None and not c.identical:
+        color = "green" if abs(c.diff_pct) <= 1.5 or -5 <= c.diff_pct < 0 else "yellow"
+        stats.append(Stat("Trainer vs meter", f"{c.diff_pct:+.1f}", "%", color, f"{c.diff_w:+.0f} W · lag {c.lag_s} s"))
+    return stats
+
+
+def power_metric_rows(rep) -> list[tuple[str, str, str]]:
+    m, d = rep.main, rep.dynamics
+    ftp = f"FTP {m.ftp:.0f} W" if m.ftp else "no FTP known"
+    rows = [
+        ("Source", rep.source if rep.source != "unknown" else "not recorded",
+         "metrics below use the power meter when the ride has one" if rep.source != "unknown"
+         else "the recording doesn't say (merged rides from before power sources were told apart: Reprocess)"),
+        ("Average power", _w(m.avg_w), f"over {format_duration(m.moving_s)} moving"),
+        ("Max power", _w(m.max_w), ""),
+        ("Normalized power", _w(m.np_w), "30 s rolling, 4th-power mean: what the effort cost"),
+        ("Variability index", f"{m.vi:.2f}" if m.vi else "–", "NP / average: ≤ 1.05 steady, > 1.1 surgy"),
+        ("Intensity factor", f"{m.intensity:.2f}" if m.intensity else "–", f"NP / {ftp}"),
+        ("TSS", f"{m.tss:.0f}" if m.tss is not None else "–", "hours × IF² × 100"),
+        ("Work", f"{m.work_kj:.0f} kJ", "≈ kcal burned (the body is ~20–25% efficient)"),
+    ]
+    if m.weight_kg:
+        rows.append(("W/kg", f"{m.per_kg(m.avg_w):.2f} avg · {m.per_kg(m.np_w):.2f} NP" if m.np_w else f"{m.per_kg(m.avg_w):.2f} avg",
+                     f"at {m.weight_kg:.1f} kg"))
+    if m.above_ftp_s is not None:
+        rows.append(("Time above FTP", format_duration(m.above_ftp_s), f"{m.above_ftp_s / m.moving_s * 100:.0f}% of moving time" if m.moving_s else ""))
+    rows.append(("Coasting", f"{m.coasting_pct:.1f}%", "moving time at 0 W"))
+    if rep.wbal_min_kj is not None:
+        used = (rep.wbal_start_kj or 0) - rep.wbal_min_kj
+        note = f"used {used:.1f} kJ ({used / rep.wbal_start_kj * 100:.0f}%) at the hardest point" if rep.wbal_start_kj else ""
+        if rep.wbal_estimated:
+            note += f" · estimated, CP = FTP, W′ = {power.DEFAULT_WPRIME_J / 1000:.0f} kJ"
+        rows.append(("W′ balance, lowest", f"{rep.wbal_min_kj:.1f} kJ", note))
+    if d.balance_left_pct is not None:
+        rows.append(("L/R balance", f"{d.balance_left_pct:.0f}/{100 - d.balance_left_pct:.0f}", "left / right share of power"))
+    elif d.single_sided:
+        rows.append(("L/R balance", "–", "single-sided power meter (left pedal): total = left leg × 2"))
+    if d.pco_left_mm is not None or d.pco_right_mm is not None:
+        sides = " · ".join(f"{side} {v:+.1f} mm" for side, v in (("L", d.pco_left_mm), ("R", d.pco_right_mm)) if v is not None)
+        rows.append(("Platform centre offset", sides, "where on the pedal the force goes, from its centre: ideally near 0"))
+    for name, left, right in (("Power phase", d.phase_left, d.phase_right), ("Peak power phase", d.peak_left, d.peak_right)):
+        if left or right:
+            sides = " · ".join(f"{side} {_angle_span(v)}" for side, v in (("L", left), ("R", right)) if v)
+            rows.append((name, sides, "crank arc producing power (start→end, length)" if name == "Power phase" else "arc of the highest force"))
+    if d.standing_s:
+        note = ""
+        if d.standing_power_w is not None and d.seated_power_w is not None:
+            note = f"standing {d.standing_power_w:.0f} W"
+            note += f" @ {d.standing_cadence:.0f} rpm" if d.standing_cadence else ""
+            note += f" · seated {d.seated_power_w:.0f} W" + (f" @ {d.seated_cadence:.0f} rpm" if d.seated_cadence else "")
+        bouts = f"{d.standing_count} time{'s' if d.standing_count != 1 else ''}"
+        rows.append(("Standing", f"{format_duration(d.standing_s)} ({bouts})", note))
+    return rows
+
+
+def power_peak_rows(rep) -> list[tuple[str, ...]]:
+    m = rep.main
+    return [
+        (power.peak_label(s), _w(w), f"{m.per_kg(w):.2f}" if m.weight_kg else "–", f"{w / m.ftp * 100:.0f}%" if m.ftp else "–")
+        for s, w in m.peaks.items()
+    ]
+
+
+def _delta(meter: float | None, trainer: float | None) -> tuple[str, str]:
+    if meter is None or trainer is None:
+        return "–", "–"
+    return f"{trainer - meter:+.0f}", f"{(trainer - meter) / meter * 100:+.1f}" if meter else "–"
+
+
+def power_tables(rep) -> list[Table]:
+    """The power tab's tables: key metrics, peak powers, and with both sources their
+    comparison (overall, by intensity, per lap)."""
+    if rep is None:
+        return []
+    tables = [Table("Power metrics", POWER_METRIC_COLUMNS, power_metric_rows(rep)),
+              Table("Peak power", PEAK_COLUMNS, power_peak_rows(rep))]
+    c = rep.comparison
+    if c is None:
+        return tables
+    rows = [("Average (paired seconds)", _w(c.meter_avg_w), _w(c.trainer_avg_w), *_delta(c.meter_avg_w, c.trainer_avg_w))]
+    if c.meter and c.trainer:
+        rows.append(("Normalized power", _w(c.meter.np_w), _w(c.trainer.np_w), *_delta(c.meter.np_w, c.trainer.np_w)))
+        rows.append(("Max", _w(c.meter.max_w), _w(c.trainer.max_w), *_delta(c.meter.max_w, c.trainer.max_w)))
+        for s in power.PEAK_DURATIONS:
+            if s in c.meter.peaks and s in c.trainer.peaks:
+                rows.append((f"Best {power.peak_label(s)}", _w(c.meter.peaks[s]), _w(c.trainer.peaks[s]),
+                             *_delta(c.meter.peaks[s], c.trainer.peaks[s])))
+        rows.append(("Work", f"{c.meter.work_kj:.0f} kJ", f"{c.trainer.work_kj:.0f} kJ", *_delta(c.meter.work_kj, c.trainer.work_kj)))
+    tables.append(Table("Power meter vs trainer", PEAK_COMPARE_COLUMNS, rows))
+    if c.bands:
+        tables.append(Table("By intensity (power meter's 10 s average)", BAND_COLUMNS, [
+            (b.name, format_duration(b.seconds), _w(b.meter_w), _w(b.trainer_w), *_delta(b.meter_w, b.trainer_w)) for b in c.bands
+        ]))
+    if c.laps:
+        tables.append(Table("By lap", LAP_POWER_COLUMNS, [
+            (l.label, format_duration(l.seconds), _w(l.meter_w), _w(l.trainer_w), *_delta(l.meter_w, l.trainer_w)) for l in c.laps
+        ]))
+    return tables
+
+
+def comparison_facts(c) -> str:
+    """One line of the comparison's raw figures: overlap, lag, correlation, fit, drift."""
+    parts = [f"{format_duration(c.seconds)} recorded by both", f"trainer lag {c.lag_s} s"]
+    if c.correlation is not None:
+        parts.append(f"r = {c.correlation:.3f}")
+    if c.slope is not None:
+        parts.append(f"trainer ≈ {c.slope:.3f} × meter {c.intercept:+.1f} W")
+    parts.append("gap by thirds " + " / ".join(f"{t:+.1f}%" for t in c.thirds_pct))
+    return " · ".join(parts)
+
+
+def power_text(rep) -> str:
+    """The whole power tab as plain text (terminal UI, copying)."""
+    if rep is None:
+        return "No power data in this activity."
+    out = []
+    c = rep.comparison
+    if c is not None:
+        out.append("POWER METER vs TRAINER")
+        out += [f"• {line}" for line in c.conclusions]
+        out.append(comparison_facts(c))
+        out.append("")
+    for table in power_tables(rep):
+        out.append(table.title.upper())
+        widths = [max(len(str(x)) for x in col) for col in zip(table.columns, *table.rows)]
+        for row in (table.columns, *table.rows):
+            out.append("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+        out.append("")
+    return "\n".join(out).rstrip()
 
 
 def week_strip_stats(view: services.TrainingWeekView) -> tuple[list[Stat], list[Stat], str]:
@@ -830,6 +1004,7 @@ def activity_menu(activity: ActivitySummary) -> list[MenuItem]:
     return [
         MenuItem("open", "Open strength sets" if strength else "Open laps", "enter"),
         MenuItem("zones", "HR & power zones", "z"),
+        MenuItem("power", "Power metrics · meter vs trainer", "w"),
         MenuItem("copy", "Copy table", "y"),
     ]
 
@@ -849,6 +1024,7 @@ def lap_menu(row) -> list[MenuItem]:
         MenuItem("rename_route", "Rename route…", "e"),
         MenuItem("note", "Note for the coach…", "n"),
         MenuItem("zones", "HR & power zones", "z"),
+        MenuItem("power", "Power metrics · meter vs trainer", "w"),
         MenuItem("copy", "Copy table", "y"),
     ]
 

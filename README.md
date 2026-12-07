@@ -137,6 +137,7 @@ Marks on the watch's laps are saved. Marks on a split, on physical laps or on cl
 | `h` | Phase time/pace/power histograms |
 | `c` | Compare intervals |
 | `z` | HR and power zones |
+| `w` | Power: the ride's power metrics, and the power meter compared with the trainer (see below) |
 | `g` | Full-size map (desktop and web apps) |
 | `t` | Strength sets: exercise, reps, weight, volume and rest of each set (strength sessions) |
 | `n` | Note for the coach: how the session felt, what went wrong… It shows under the activity and goes into the training export as the session's `athlete_note` |
@@ -216,6 +217,40 @@ Put workout files in the `workouts/` folder. Each file describes one structured 
 Past plans move to `workouts/archive/` automatically (see Settings). Nothing is deleted, and the app still knows they were uploaded.
 
 **Planning with an AI assistant:** give an AI assistant (ChatGPT, Claude, …) the contents of `src/workout_schema.json` and ask it for workouts that follow it. For strength workouts, give it `src/garmin_exercises.json` as well. The planned strength workouts in the week export use the same shape, so the assistant can start from those. A whole week can come as one `.zip` with one `.json` per workout. Drop the zip into `workouts/`; the app unpacks it and shows it as a collapsible week.
+
+### Power (`w`)
+
+A ride with power gets tiles at the top for normalized power (with IF and VI), TSS from power, work in kJ and W/kg. Its **Power** tab (`w`) shows:
+
+- **Power metrics:** average and max power, normalized power, variability index (NP / average), intensity factor (NP / FTP), TSS, work, W/kg, time above FTP, coasting, and the lowest W′ balance. W′ balance is the Edge's own when it records one; otherwise it is estimated with CP = FTP and W′ = 20 kJ. They are worked out over the moving time, with Garmin's FTP and your weight on the day of the ride.
+- **Pedalling,** from the power meter: L/R balance (dual-sided meters), platform centre offset, the power phase and its peak (start → end crank angle), and time out of the saddle with standing and seated power and cadence. A single-sided meter (left pedal only) is labelled as one: its total is the left leg doubled.
+- **Peak power:** the best 5 s, 15 s, 30 s, 1, 2, 5, 10, 20, 30 and 60 min, in W, W/kg and % of FTP.
+
+**Two power sources.** The app records where the power came from: the bike's **power meter** (pedals or crank) or the **smart trainer**. A ride has both in three cases:
+
+- TrainingPeaks Virtual paired with both: it writes "Powermeter Power" and "Trainer Power" in its file.
+- The Edge on the power meter and TPV or RideCave on the trainer: the two recordings are merged.
+- The Edge on the power meter, plus a TPV or RideCave file imported with `x` → Import files.
+
+For such a ride, the Power tab compares the two sources:
+
+- the gap at the same seconds, in W and %;
+- the best powers and NP of each source;
+- the gap by intensity zone and by lap;
+- how far the trainer's reading lags the meter's;
+- the drift from the first third of the ride to the last.
+
+It then concludes in plain language. Some examples:
+
+- a trainer 2–5% lower than the meter is ordinary drivetrain loss;
+- a trainer reading higher, or more than 5% lower, needs calibrating;
+- a gap that grows with intensity is a scaling error, not an offset;
+- a gap that changes as the ride goes on is warm-up drift;
+- on a single-sided meter, leg imbalance shows up as a gap.
+
+All the ride's metrics use the power meter whenever it recorded. `y` copies the whole report as text. The training export carries the same data: an activity's `power` block, its `dual` comparison and conclusions, and each lap and split's `meter_w` / `trainer_w`.
+
+Rides merged before this version don't know their power source until a Reprocess (`r`); they show it as "not recorded".
 
 ### Pauses, virtual rides and route leaderboards
 

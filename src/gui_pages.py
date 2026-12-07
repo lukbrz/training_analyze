@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -473,6 +474,7 @@ class LapsPage(Page):
         self.bind("f", "Interval-only", self.toggle_filter)
         self.bind("h", "Phase time/pace/power", self.histograms)
         self.bind("t", "Strength sets", self.strength_sets)
+        self.bind("w", "Power", self.power)
         self.bind("b", "Route leaderboard", self.leaderboard)
         self.bind("e", "Rename route", self.rename_route)
         self.bind("n", "Note for coach", self.edit_note)
@@ -482,7 +484,7 @@ class LapsPage(Page):
             "toggle_interval": self.toggle_interval, "split_intervals": self.split_intervals,
             "toggle_filter": self.toggle_filter, "map": self.open_map, "compare": self.compare,
             "phase_metrics": self.histograms, "physical_laps": self.physical_laps,
-            "zones": lambda: self.window_.push(ZonesPage(self.window_, activity, client)),
+            "zones": lambda: self.window_.push(ZonesPage(self.window_, activity, client)), "power": self.power,
             "leaderboard": self.leaderboard, "rename_route": self.rename_route, "note": self.edit_note,
             "copy": lambda: copy_text(self, self.session.copy_tsv(), f"{self.table.rowCount()} laps"),
         })
@@ -504,7 +506,8 @@ class LapsPage(Page):
 
     def _track_loaded(self, _) -> None:
         self._refresh_side_map(refit=True)
-        stats = display.activity_metric_stats(self.session.advanced_metrics(), self.session.pause_stat(), self.session.incline_stat())
+        stats = display.activity_metric_stats(self.session.advanced_metrics(), self.session.pause_stat(),
+                                              self.session.incline_stat(), self.session.power_stats())
         if stats:
             self.metric_tiles.set_stats(stats)
             self.metric_tiles.setVisible(True)
@@ -647,6 +650,16 @@ class LapsPage(Page):
             return
         switch_page(self, StrengthSetsPage, lambda: StrengthSetsPage(self.window_, self.activity, self.client))
 
+    def power(self) -> None:
+        if self.session.records is None:
+            self.notify("Still loading the activity's records — try again in a moment", "warning")
+            return
+        report = self.session.power_report()
+        if report is None:
+            self.notify("No power data in this activity", "warning")
+            return
+        self.window_.push(PowerPage(self.window_, self.activity, report))
+
     def histograms(self) -> None:
         try:
             phases = self.session.histogram_phases()
@@ -749,6 +762,40 @@ class ZonesPage(Page):
     def _error(self, message: str) -> None:
         self.status.setText(message)
         self.notify(message, "error")
+
+
+class PowerPage(Page):
+    """The ride's power metrics, peak powers and — with both a power meter and a trainer
+    recorded — their comparison and what it says (see power.py)."""
+
+    def __init__(self, window, activity: ActivitySummary, report) -> None:
+        super().__init__(window)
+        self.layout_.addWidget(label(f"Power — {activity.name}", "status"))
+        body = QWidget()
+        column = QVBoxLayout(body)
+        c = report.comparison
+        if c is not None:
+            column.addWidget(label("Power meter vs trainer", "pageTitle"))
+            column.addWidget(label("\n".join(f"• {line}" for line in c.conclusions), wrap=True))
+            column.addWidget(label(display.comparison_facts(c), "status", wrap=True))
+        self.tables = []
+        for table in display.power_tables(report):
+            column.addWidget(label(table.title, "pageTitle"))
+            widget = make_table(table.columns, stretch_column=len(table.columns) - 1 if table.columns[-1] == "Note" else None)
+            fill_table(widget, table.rows)
+            widget.setMinimumHeight(min(len(table.rows), 18) * 31 + 40)
+            column.addWidget(widget)
+            self.tables.append(widget)
+        column.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        self.layout_.addWidget(scroll, 1)
+        self.bind_back()
+        self.bind("y", "Copy", lambda: copy_text(self, display.power_text(report), "power report"))
+
+    def focus_widget(self):
+        return self.tables[0] if self.tables else None
 
 
 class StrengthSetsPage(Page):

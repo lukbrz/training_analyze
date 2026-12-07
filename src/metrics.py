@@ -196,7 +196,13 @@ def segment_stats(records: list[RecordPoint], foot: bool) -> dict:
         "avg_power_w": _mean(power), "np_w": normalized_power(records),
         "cadence": _mean([r.cadence for r in moving]),
         "incline_pct": _mean([r.incline_pct for r in records if r.incline_pct is not None]),
+        "balance_left_pct": _mean([r.balance_left_pct for r in records if r.balance_left_pct is not None]),
     }
+    # Both power sources (see power.py): each one's average over the seconds both recorded.
+    both = [r for r in records if r.power_meter is not None and r.power_trainer is not None]
+    if len(both) >= 10:
+        out["meter_w"] = _mean([r.power_meter for r in both])
+        out["trainer_w"] = _mean([r.power_trainer for r in both])
     out["moving_s"] = elapsed - paused_s
     if paused_s:
         out["paused_s"] = paused_s

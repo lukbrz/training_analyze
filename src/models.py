@@ -80,6 +80,37 @@ class RecordPoint:
     # Treadmill incline in % from an incline sensor's Connect IQ field (NPE Runn's
     # "inclineRunn"); None elsewhere.
     incline_pct: float | None = None
+    # Power by source, when the recording says where its power came from (see power.py):
+    # the bike's own power meter (pedals / crank / spider) and the smart trainer. `power` is
+    # the activity's main channel, which is one of the two (the meter, when there is one).
+    power_meter: float | None = None
+    power_trainer: float | None = None
+    # Cycling dynamics from the power meter: left leg's share of the total in % (dual-sided
+    # meters only), platform centre offset per pedal in mm, and the power phase (the crank arc
+    # producing positive power) and its peak, as start / end crank angles in degrees.
+    balance_left_pct: float | None = None
+    pco_left_mm: float | None = None
+    pco_right_mm: float | None = None
+    phase_left_start: float | None = None
+    phase_left_end: float | None = None
+    phase_right_start: float | None = None
+    phase_right_end: float | None = None
+    peak_left_start: float | None = None
+    peak_left_end: float | None = None
+    peak_right_start: float | None = None
+    peak_right_end: float | None = None
+    # 1 while riding out of the saddle (the Edge's rider-position events), 0 seated.
+    standing: float | None = None
+    # W' balance in kJ as the bike computer computed it (Garmin Edge's 'wprime_bal').
+    wbal_kj: float | None = None
+
+
+# The power-meter fields above, in order (merged, cached and interpolated like the rest).
+POWER_FIELDS = (
+    "power_meter", "power_trainer", "balance_left_pct", "pco_left_mm", "pco_right_mm",
+    "phase_left_start", "phase_left_end", "phase_right_start", "phase_right_end",
+    "peak_left_start", "peak_left_end", "peak_right_start", "peak_right_end", "standing", "wbal_kj",
+)
 
 
 @dataclass

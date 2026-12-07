@@ -136,7 +136,12 @@ def save_merged_records(
 ) -> None:
     records_dir.mkdir(parents=True, exist_ok=True)
     path = records_dir / f"{activity_id}.json"
-    data = [{**dataclasses.asdict(r), "timestamp_utc": r.timestamp_utc.isoformat()} for r in records]
+    # Empty fields left out (most of them, on most activities): loading fills them back in.
+    data = [
+        {k: v for k, v in dataclasses.asdict(r).items() if v is not None or k == "distance_m"}
+        | {"timestamp_utc": r.timestamp_utc.isoformat()}
+        for r in records
+    ]
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 

@@ -20,6 +20,7 @@ import fit_parser
 import intervals
 import metrics
 import notes
+import power
 import services
 import settings
 import storage
@@ -115,6 +116,7 @@ class LapsSession:
         self.interval_splits: dict[tuple[str, int], list[Lap]] = {}
         self.show_intervals_only = False
         self.records: list[fit_parser.RecordPoint] | None = None
+        self._power: tuple | None = None  # (power_report(),) once computed
         # The CLIMBS section, found once the records are loaded (None until then); each climb
         # lap's Climb and ClimbStats by id(lap). Not for sports without climbs (swims...).
         self.climbs_kind = climbs.kind(activity.sport)
@@ -519,6 +521,19 @@ class LapsSession:
     def incline_stat(self) -> display.Stat | None:
         """A treadmill run's incline tile; records must be loaded."""
         return display.incline_stat(self.records or [])
+
+    def power_report(self) -> "power.PowerReport | None":
+        """The ride's power metrics and, with both sources, the power meter against the
+        trainer (lap by lap over the device laps); records must be loaded. None without power."""
+        if self._power is None:
+            records = self.records or []
+            laps = power.lap_slices(storage.load_laps(self.activity.activity_id), records, self.utc_offset or timedelta())
+            self._power = (power.report(records, self.activity.start_time_local[:10], laps),)
+        return self._power[0]
+
+    def power_stats(self) -> list[display.Stat]:
+        """The headline power tiles (display.power_stats); records must be loaded."""
+        return display.power_stats(self.power_report())
 
     def compare_inputs(self) -> tuple[list[Lap], list[fit_parser.RecordPoint], timedelta]:
         marked = self.marked_laps()

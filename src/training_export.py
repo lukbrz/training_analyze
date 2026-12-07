@@ -20,6 +20,7 @@ import fit_parser
 import intervals
 import metrics
 import notes
+import power
 import services
 import settings
 import storage
@@ -27,7 +28,7 @@ import training_load as tl
 from models import ActivitySummary, Lap, format_speed_or_pace
 
 FORMAT = "training_analyze/export"
-VERSION = 6
+VERSION = 7
 # What can be exported: 0 = this week so far (Monday to today), else that many complete
 # Monday-Sunday weeks ending last Sunday.
 CHOICES = (0, 1, 4, 12, 24)
@@ -46,6 +47,15 @@ UNITS = {
                  "figures are over the whole interval, the laps' own figures are in 'laps'",
     "incline_pct": "treadmill incline from the treadmill's incline sensor (NPE Runn); on such runs elevation, ascent and gap_pace come from it "
                    "(the belt climbs incline x distance), not from GPS or a barometer",
+    "power": "an activity's power analysis (rides with power): 'source' = where the main power comes from ('power meter' on the bike — pedals/crank — "
+             "or 'trainer'); metrics over the moving time with the FTP and weight of the day: np_w (normalized power), variability_index (NP / avg), "
+             "intensity_factor (NP / FTP), tss, work_kj, w_per_kg, peaks (best average power over 5 s ... 60 min), time_above_ftp_s, coasting_pct; "
+             "'dynamics' = the power meter's pedalling data (balance_left_pct dual-sided meters only; single_sided = left pedal doubled; pco_mm = "
+             "platform centre offset; power_phase / peak_phase = crank arc start/end/length in degrees; standing time); wbal = W' balance in kJ "
+             "(bike computer's, else estimated with CP = FTP, W' = 20 kJ); 'dual' = when both the power meter and the trainer were recorded: "
+             "their comparison (trainer minus meter; lag_s = how many seconds the trainer's reading trails; by intensity, by lap, gap by thirds = drift) "
+             "and rule-based conclusions. A trainer measuring after the chain normally reads 2-5% lower than the meter",
+    "meter_w": "lap / split average of the bike's power meter and 'trainer_w' of the smart trainer, over the seconds both recorded (rides with both sources)",
     "paused_s": "time within a lap / split / activity spent stopped (no movement, power or cadence for 10 s or more) or not recording; pace, HR, power and NP are over the moving time",
     # "splits": see splits_help() — the sizes are settings
     "climbs": "an activity's uphill stretches found on its elevation profile: rides >= 500 m and +20 m, runs/hikes >= 150 m and +10 m, "
@@ -228,7 +238,7 @@ FOOT_COLUMNS = (
 )
 RIDE_COLUMNS = (
     "split", "start_local", "duration_s", "paused_s", "distance_m", "speed", "avg_hr", "min_hr", "max_hr",
-    "avg_power_w", "np_w", "cadence_rpm", "ascent_m", "descent_m",
+    "avg_power_w", "np_w", "meter_w", "trainer_w", "balance_left_pct", "cadence_rpm", "ascent_m", "descent_m",
 )
 
 
@@ -258,6 +268,9 @@ def _segment(segment: Lap, sport: str, records: list) -> dict:
         "incline_pct": _r(stats.get("incline_pct")) if foot else None,
         "avg_hr": _r(hr, 0), "min_hr": stats.get("min_hr"), "max_hr": stats.get("max_hr"),
         "avg_power_w": _r(power, 0), "np_w": _r(stats.get("np_w"), 0),
+        "meter_w": None if foot else _r(stats.get("meter_w"), 0),
+        "trainer_w": None if foot else _r(stats.get("trainer_w"), 0),
+        "balance_left_pct": None if foot else _r(stats.get("balance_left_pct")),
         ("cadence_spm" if foot else "cadence_rpm"): _r(stats.get("cadence"), 0),
         "ground_contact_ms": _r(stats.get("ground_contact_ms"), 0),
         "vertical_oscillation_mm": _r(stats.get("vertical_oscillation_mm")),
@@ -425,6 +438,75 @@ def _activity_metrics(a: ActivitySummary, stats: dict | None, records: list) -> 
     return out
 
 
+def _table(columns: tuple[str, ...], rows: list[list]) -> dict:
+    return {"columns": list(columns), "rows": rows}
+
+
+def _span(span) -> dict | None:
+    return {"start_deg": _r(span[0], 0), "end_deg": _r(span[1], 0), "length_deg": _r(power.arc(span), 0)} if span else None
+
+
+def _power(a: ActivitySummary, records: list, laps: list[Lap]) -> dict | None:
+    """The ride's power analysis (power.report) — None without power."""
+    offset = fit_parser.load_utc_offset(a.activity_id, a.start_time_local) if records else None
+    rep = power.report(records, a.start_time_local[:10], power.lap_slices(laps, records, offset) if offset is not None else ())
+    if rep is None:
+        return None
+    m, d = rep.main, rep.dynamics
+    out = {
+        "source": rep.source, "ftp_w": _r(m.ftp, 0), "weight_kg": _r(m.weight_kg),
+        "moving_s": _r(m.moving_s, 0), "avg_w": _r(m.avg_w, 0), "max_w": _r(m.max_w, 0), "np_w": _r(m.np_w, 0),
+        "variability_index": _r(m.vi, 2), "intensity_factor": _r(m.intensity, 2), "tss": _r(m.tss, 0),
+        "work_kj": _r(m.work_kj, 0), "w_per_kg_avg": _r(m.per_kg(m.avg_w), 2), "w_per_kg_np": _r(m.per_kg(m.np_w), 2),
+        "time_above_ftp_s": _r(m.above_ftp_s, 0), "coasting_pct": _r(m.coasting_pct),
+        "peaks": _table(("duration_s", "w", "w_per_kg", "pct_ftp"), [
+            [s, _r(w, 0), _r(m.per_kg(w), 2), _r(w / m.ftp * 100, 0) if m.ftp else None] for s, w in m.peaks.items()
+        ]),
+    }
+    if rep.wbal_min_kj is not None:
+        out["wbal"] = {"start_kj": _r(rep.wbal_start_kj), "min_kj": _r(rep.wbal_min_kj), "estimated": rep.wbal_estimated}
+    dyn = {
+        "balance_left_pct": _r(d.balance_left_pct), "single_sided": d.single_sided or None,
+        "pco_left_mm": _r(d.pco_left_mm), "pco_right_mm": _r(d.pco_right_mm),
+        "power_phase_left": _span(d.phase_left), "power_phase_right": _span(d.phase_right),
+        "peak_phase_left": _span(d.peak_left), "peak_phase_right": _span(d.peak_right),
+        "standing_s": _r(d.standing_s, 0) or None, "standing_count": d.standing_count or None,
+        "standing_w": _r(d.standing_power_w, 0), "seated_w": _r(d.seated_power_w, 0),
+        "standing_cadence_rpm": _r(d.standing_cadence, 0), "seated_cadence_rpm": _r(d.seated_cadence, 0),
+    }
+    dyn = {k: v for k, v in dyn.items() if v is not None}
+    if dyn:
+        out["dynamics"] = dyn
+    c = rep.comparison
+    if c is not None:
+        def row(name, meter, trainer):
+            diff = trainer - meter if meter is not None and trainer is not None else None
+            return [name, _r(meter, 0), _r(trainer, 0), _r(diff, 0), _r(diff / meter * 100, 1) if diff is not None and meter else None]
+
+        rows = [row("avg_paired", c.meter_avg_w, c.trainer_avg_w)]
+        if c.meter and c.trainer:
+            rows += [row("np", c.meter.np_w, c.trainer.np_w), row("max", c.meter.max_w, c.trainer.max_w)]
+            rows += [row(f"best_{s}s", c.meter.peaks[s], c.trainer.peaks[s]) for s in power.PEAK_DURATIONS
+                     if s in c.meter.peaks and s in c.trainer.peaks]
+            rows.append(row("work_kj", c.meter.work_kj, c.trainer.work_kj))
+        columns = ("metric", "power_meter_w", "trainer_w", "diff_w", "diff_pct")
+        out["dual"] = {
+            "paired_s": _r(c.seconds, 0), "identical": c.identical or None, "lag_s": c.lag_s,
+            "correlation": _r(c.correlation, 3), "fit_slope": _r(c.slope, 3), "fit_intercept_w": _r(c.intercept, 1),
+            "gap_by_third_pct": [_r(t) for t in c.thirds_pct],
+            "comparison": _table(columns, rows),
+            "by_intensity": _table(("band", "seconds", "power_meter_w", "trainer_w", "diff_pct"), [
+                [b.name, _r(b.seconds, 0), _r(b.meter_w, 0), _r(b.trainer_w, 0), _r(b.diff_pct)] for b in c.bands
+            ]),
+            "by_lap": _table(("lap", "seconds", "power_meter_w", "trainer_w", "diff_pct"), [
+                [l.label, _r(l.seconds, 0), _r(l.meter_w, 0), _r(l.trainer_w, 0), _r(l.diff_pct)] for l in c.laps
+            ]),
+            "conclusions": c.conclusions,
+        }
+        out["dual"] = {k: v for k, v in out["dual"].items() if v is not None}
+    return {k: v for k, v in out.items() if v is not None}
+
+
 @dataclass
 class _Context:
     """What every session of an export needs, loaded once."""
@@ -500,6 +582,10 @@ def _activity(a: ActivitySummary, item: tl.WeekItem, ctx: _Context) -> dict:
             }
     laps = storage.load_laps(a.activity_id)
     out["laps"] = _lap_tree(a, laps, records, ctx.splits)
+    if family == "cycling" and records:
+        power_node = _power(a, records, laps)
+        if power_node:
+            out["power"] = power_node
     climb_table = _climbs_table(a, records)
     if climb_table:
         out["climbs"] = climb_table

@@ -7,7 +7,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, HorizontalGroup, Vertical
+from textual.containers import Horizontal, HorizontalGroup, Vertical, VerticalScroll
 from textual.coordinate import Coordinate
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, OptionList, Select, Static, TextArea
@@ -603,6 +603,7 @@ class LapsScreen(ContextMenuMixin, Screen):
         Binding("escape", "back", "Back", priority=True),
         Binding("m", "toggle_interval", "Mark interval"),
         Binding("z", "zones", "Zones"),
+        Binding("w", "power", "Power"),
         Binding("c", "compare", "Compare intervals"),
         Binding("p", "physical_laps", "Re-detect loops"),
         Binding("i", "split_intervals", "Split intervals"),
@@ -675,7 +676,8 @@ class LapsScreen(ContextMenuMixin, Screen):
         self.track_layers = layers
         self._draw_track()
         if self.session.records is not None:
-            extra = display.activity_metrics_text(self.session.advanced_metrics(), self.session.pause_stat(), self.session.incline_stat())
+            extra = display.activity_metrics_text(self.session.advanced_metrics(), self.session.pause_stat(),
+                                                  self.session.incline_stat(), self.session.power_stats())
             if extra:
                 self.summary_extra = extra
                 self._update_summary()
@@ -861,6 +863,16 @@ class LapsScreen(ContextMenuMixin, Screen):
     def action_copy(self) -> None:
         table = self.query_one(DataTable)
         _copy_to_clipboard(self, self.session.copy_tsv(), f"{table.row_count} laps")
+
+    def action_power(self) -> None:
+        if self.session.records is None:
+            self.notify("Still loading the activity's records — try again in a moment", severity="warning")
+            return
+        report = self.session.power_report()
+        if report is None:
+            self.notify("No power data in this activity", severity="warning")
+            return
+        self.app.push_screen(PowerScreen(self.activity, report))
 
     def action_phase_metrics(self) -> None:
         try:
@@ -1130,6 +1142,34 @@ class StrengthSetsScreen(Screen):
     def action_copy(self) -> None:
         table = self.query_one(DataTable)
         _copy_to_clipboard(self, _table_as_tsv(table), f"{table.row_count} sets")
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class PowerScreen(Screen):
+    """The ride's power metrics, peak powers and — with both a power meter and a trainer
+    recorded — their comparison and what it says (see power.py)."""
+
+    BINDINGS = [
+        Binding("escape", "back", "Back", priority=True),
+        Binding("y", "copy", "Copy"),
+    ]
+
+    def __init__(self, activity: ActivitySummary, report) -> None:
+        super().__init__()
+        self.activity = activity
+        self.text = display.power_text(report)
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(f"Power — {self.activity.name}")
+        with VerticalScroll():
+            yield Static(self.text, markup=False)
+        yield Footer()
+
+    def action_copy(self) -> None:
+        _copy_to_clipboard(self, self.text, "power report")
 
     def action_back(self) -> None:
         self.app.pop_screen()

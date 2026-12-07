@@ -1,7 +1,7 @@
 import dataclasses
 from datetime import datetime
 
-from models import ActivitySummary, RecordPoint
+from models import POWER_FIELDS, ActivitySummary, RecordPoint
 
 START_TIME_TOLERANCE_S = 180.0
 DISTANCE_TOLERANCE = 0.2
@@ -96,7 +96,8 @@ GEO_FIELDS = ("distance_m", "speed_mps", "lat", "lon", "altitude_m")
 
 
 # Fields merged like HR/power: the primary's value, else the first other stream's.
-EXTRA_FIELDS = ("cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct")
+EXTRA_FIELDS = ("cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct",
+                *POWER_FIELDS)
 
 
 def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = None) -> list[RecordPoint]:
@@ -106,6 +107,11 @@ def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = Non
     own field values win, with any null field filled from a later stream that has data
     there; a timestamp missing from the primary stream entirely (a recording gap) is
     filled in wholesale from whichever other stream has it.
+
+    Power: when any recording has the bike's power meter (see RecordPoint.power_meter), its
+    reading is the merged 'power' wherever it has one, whichever recording it came from — a
+    bike computer on the meter and a riding app on the trainer give two channels, and the
+    meter is the reference.
 
     Known limitation: `distance_m` is each device's own cumulative-distance measurement,
     so switching source at a gap can introduce a small jump rather than a perfectly smooth
@@ -141,6 +147,8 @@ def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = Non
             altitude_m=_first_non_null(candidates, "altitude_m"),
             **{f: _first_non_null(candidates, f) for f in EXTRA_FIELDS},
         )
+        if point.power_meter is not None:
+            point.power = point.power_meter
         if geo is not None:
             source = geo.get(ts)
             for field in GEO_FIELDS:

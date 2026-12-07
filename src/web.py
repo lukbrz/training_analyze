@@ -450,6 +450,7 @@ def laps_page(activity_id: str) -> None:
         phases_tab = ui.tab("Phases (h)")
         compare_tab = ui.tab("Compare (c)")
         zones_tab = ui.tab("Zones (z)")
+        power_tab = ui.tab("Power (w)") if activity.avg_power or training_load.sport_family(activity.sport) == "cycling" else None
         sets_tab = ui.tab("Sets (t)") if services.is_strength(activity) else None
     # A gym session opens on its sets; everything else on its laps.
     with ui.tab_panels(tabs, value=sets_tab or laps_tab).classes("w-full").style("background: transparent"):
@@ -484,6 +485,9 @@ def laps_page(activity_id: str) -> None:
             compare_area = ui.column().classes("w-full gap-2")
         with ui.tab_panel(zones_tab).classes("p-0"):
             zones_area = ui.column().classes("w-full gap-2")
+        if power_tab is not None:
+            with ui.tab_panel(power_tab).classes("p-0"):
+                power_area = ui.column().classes("w-full gap-2")
         if sets_tab is not None:
             with ui.tab_panel(sets_tab).classes("p-0"):
                 sets_area = ui.column().classes("w-full gap-2")
@@ -551,7 +555,8 @@ def laps_page(activity_id: str) -> None:
             await refresh_side_map(0, fit=True)
         if session.records is not None:
             with applog.timed(f"{what}: advanced metrics", page_log):
-                extra = display.activity_metric_stats(await run.io_bound(session.advanced_metrics), session.pause_stat(), session.incline_stat())
+                extra = display.activity_metric_stats(await run.io_bound(session.advanced_metrics), session.pause_stat(),
+                                                      session.incline_stat(), await run.io_bound(session.power_stats))
             if extra:
                 with metrics_area:
                     stat_tiles(extra)
@@ -707,6 +712,39 @@ def laps_page(activity_id: str) -> None:
             ui.html(escape(display.strength_summary(sets))).classes("ta-pre")
             grid(display.SET_COLUMNS, grid_rows(display.strength_rows(sets)), height="55vh")
 
+    async def show_power() -> None:
+        if power_tab is None:
+            notify("No power data in this activity", "warning")
+            return
+        state["power_loaded"] = True
+        tabs.set_value(power_tab)
+        power_area.clear()
+        with power_area:
+            status = ui.label("Computing power metrics...").classes("ta-status")
+        try:
+            await run.io_bound(session.ensure_records)
+            report = await run.io_bound(session.power_report)
+        except Exception as e:
+            status.set_text(f"Couldn't compute power metrics: {e}")
+            return
+        if report is None:
+            status.set_text("No power data in this activity")
+            return
+        status.delete()
+        with power_area:
+            c = report.comparison
+            if c is not None:
+                ui.label("Power meter vs trainer").classes("font-semibold")
+                ui.html("<ul style='margin:0 0 0 1.2em; list-style:disc'>" + "".join(f"<li>{escape(line)}</li>" for line in c.conclusions) + "</ul>")
+                ui.label(display.comparison_facts(c)).classes("ta-status")
+            with ui.row().classes("w-full gap-4 items-start ta-wrap"):
+                for table in display.power_tables(report):
+                    wide = "Note" in table.columns  # (the metrics table's notes need the room)
+                    with ui.column().classes("gap-1").style(f"flex: {'2 1 760px' if wide else '1 1 420px'}; min-width: 320px"):
+                        ui.label(table.title).classes("font-semibold")
+                        grid(table.columns, grid_rows(table.rows), height=f"{min(len(table.rows), 18) * 42 + 60}px")
+            ui.button("Copy (y)", on_click=lambda: copy(display.power_text(report), "power report")).props("outline")
+
     async def go_back() -> None:
         if tabs.value != laps_tab and tabs.value != "Laps":
             tabs.set_value(laps_tab)
@@ -717,6 +755,9 @@ def laps_page(activity_id: str) -> None:
     frame.bind("m", "Mark interval", toggle_interval)
     frame.bind("z", "Zones", show_zones)
     frame.bind("t", "Strength sets", show_sets)
+    frame.bind("w", "Power", show_power)
+    if power_tab is not None:  # clicking the tab loads it too
+        tabs.on_value_change(lambda e: show_power() if e.value in (power_tab, "Power (w)") and not state.get("power_loaded") else None)
     frame.bind("b", "Route leaderboard", lambda: open_leaderboard())
     frame.bind("e", "Rename route", rename_route)
     frame.bind("n", "Note for coach", edit_note)
@@ -736,7 +777,7 @@ def laps_page(activity_id: str) -> None:
     row_context_menu(table, lambda row: display.lap_menu(session.row(row)), {
         "toggle_interval": toggle_interval, "split_intervals": split_intervals, "toggle_filter": toggle_filter,
         "map": draw_map, "compare": draw_compare, "phase_metrics": show_phases, "physical_laps": physical_laps,
-        "zones": show_zones,
+        "zones": show_zones, "power": show_power,
         "leaderboard": lambda: open_leaderboard(), "rename_route": rename_route, "note": edit_note,
         "copy": lambda: copy(session.copy_tsv(), f"{len(state['rows'])} laps"),
     })
