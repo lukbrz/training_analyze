@@ -249,7 +249,18 @@ It then concludes in plain language. Some examples:
 - a gap that changes as the ride goes on is warm-up drift;
 - on a single-sided meter, leg imbalance shows up as a gap.
 
-All the ride's metrics use the power meter whenever it recorded. `y` copies the whole report as text. The training export carries the same data: an activity's `power` block, its `dual` comparison and conclusions, and each lap and split's `meter_w` / `trainer_w`.
+**The same power meter, recorded twice.** When the Edge and the app (TPV or RideCave) both took power from the power meter, the Power tab compares the two recordings instead: **Garmin vs app**. It shows:
+
+- the gap between them, leaving out dropouts;
+- dropouts: seconds where one had no reading while the other had power;
+- the delay between the two recordings;
+- best powers and NP of each.
+
+Two recordings of one meter normally agree within a few tenths of a percent, so a bigger gap points at the recording (dropouts, or an app that smooths power), not at the meter.
+
+RideCave's files don't say which sensor they read. The app counts such a recording as the power meter when it matches the Edge's meter within 1%; otherwise as the trainer. Older merged rides pick this up after Reprocess (`r`).
+
+All the ride's metrics use the power meter whenever it recorded (Garmin's recording, when there are two). `y` copies the whole report as text. The training export carries the same data: an activity's `power` block, its `dual` comparison (meter vs trainer) or `recordings` comparison (Garmin vs app) with conclusions, and each lap and split's `meter_w` / `trainer_w`.
 
 Rides merged before this version don't know their power source until a Reprocess (`r`); they show it as "not recorded".
 

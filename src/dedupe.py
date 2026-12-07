@@ -1,6 +1,9 @@
 import dataclasses
 from datetime import datetime
 
+import dataclasses
+
+import power
 from models import POWER_FIELDS, ActivitySummary, RecordPoint
 
 START_TIME_TOLERANCE_S = 180.0
@@ -100,7 +103,8 @@ EXTRA_FIELDS = ("cadence", "stance_time_ms", "vertical_oscillation_mm", "vertica
                 *POWER_FIELDS)
 
 
-def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = None) -> list[RecordPoint]:
+def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = None,
+                  guessed: frozenset[int] = frozenset()) -> list[RecordPoint]:
     """Combine multiple record streams for the same physical session into one, keyed by
     wall-clock second (FIT timestamps are UTC regardless of device, so streams line up
     without any offset conversion). `streams[0]` is primary: at each shared timestamp its
@@ -111,7 +115,12 @@ def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = Non
     Power: when any recording has the bike's power meter (see RecordPoint.power_meter), its
     reading is the merged 'power' wherever it has one, whichever recording it came from — a
     bike computer on the meter and a riding app on the trainer give two channels, and the
-    meter is the reference.
+    meter is the reference. When two recordings both took power from the meter (the bike
+    computer, and an app paired with the meter too), the first one's is the meter and the
+    other's becomes power_meter_app, to compare the two recordings (power.compare). `guessed`:
+    indices of streams whose source is only guessed — an app's file that names no sensor,
+    labelled "trainer" (fit_parser.power_source_guessed); such a stream that matches the
+    meter (power.same_meter) is taken as the meter recorded twice.
 
     Known limitation: `distance_m` is each device's own cumulative-distance measurement,
     so switching source at a gap can introduce a small jump rather than a perfectly smooth
@@ -126,6 +135,7 @@ def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = Non
     """
     if not streams:
         return []
+    streams = _second_meter_recordings(streams, guessed)
     by_ts = [{r.timestamp_utc.replace(microsecond=0): r for r in stream} for stream in streams]
     all_ts = sorted(set().union(*by_ts))
 
@@ -160,6 +170,30 @@ def merge_records(streams: list[list[RecordPoint]], geo_source: int | None = Non
                 setattr(point, field, value)
         merged.append(point)
     return merged
+
+
+def _second_meter_recordings(streams: list[list[RecordPoint]], guessed: frozenset[int]) -> list[list[RecordPoint]]:
+    """The streams with every recording of the power meter after the first one moved to
+    power_meter_app (copies; the parsed records may be cached)."""
+    def has(stream, attr):
+        return any(getattr(p, attr) is not None for p in stream)
+
+    reference = next((i for i, stream in enumerate(streams) if has(stream, "power_meter")), None)
+    if reference is None:
+        return streams
+    out = list(streams)
+    for i, stream in enumerate(streams):
+        if i == reference:
+            continue
+        if has(stream, "power_meter"):
+            attr = "power_meter"
+        elif i in guessed and has(stream, "power_trainer") and power.same_meter(
+                streams[reference], "power_meter", stream, "power_trainer"):
+            attr = "power_trainer"
+        else:
+            continue
+        out[i] = [dataclasses.replace(p, power_meter_app=getattr(p, attr), **{attr: None}) for p in stream]
+    return out
 
 
 def _first_non_null(records: list[RecordPoint], attr: str):

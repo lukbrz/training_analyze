@@ -749,9 +749,8 @@ def laps_page(activity_id: str) -> None:
             return
         status.delete()
         with power_area:
-            c = report.comparison
-            if c is not None:
-                ui.label("Power meter vs trainer").classes("font-semibold")
+            for c in report.comparisons:
+                ui.label(c.title).classes("font-semibold")
                 ui.html("<ul style='margin:0 0 0 1.2em; list-style:disc'>" + "".join(f"<li>{escape(line)}</li>" for line in c.conclusions) + "</ul>")
                 ui.label(display.comparison_facts(c)).classes("ta-status")
             with ui.row().classes("w-full gap-4 items-start ta-wrap"):

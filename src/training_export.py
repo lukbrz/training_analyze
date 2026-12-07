@@ -28,7 +28,7 @@ import training_load as tl
 from models import ActivitySummary, Lap, format_speed_or_pace
 
 FORMAT = "training_analyze/export"
-VERSION = 7
+VERSION = 8
 # What can be exported: 0 = this week so far (Monday to today), else that many complete
 # Monday-Sunday weeks ending last Sunday.
 CHOICES = (0, 1, 4, 12, 24)
@@ -54,7 +54,10 @@ UNITS = {
              "platform centre offset; power_phase / peak_phase = crank arc start/end/length in degrees; standing time); wbal = W' balance in kJ "
              "(bike computer's, else estimated with CP = FTP, W' = 20 kJ); 'dual' = when both the power meter and the trainer were recorded: "
              "their comparison (trainer minus meter; lag_s = how many seconds the trainer's reading trails; by intensity, by lap, gap by thirds = drift) "
-             "and rule-based conclusions. A trainer measuring after the chain normally reads 2-5% lower than the meter",
+             "and rule-based conclusions. A trainer measuring after the chain normally reads 2-5% lower than the meter. 'recordings' = when "
+             "the same power meter was recorded twice, by Garmin and by a riding app paired with it too: the same tables with garmin_w / app_w "
+             "(app minus Garmin), dropouts (seconds each had no reading while the other had power) and conclusions — a difference here is "
+             "the recording's, not the meter's",
     "meter_w": "lap / split average of the bike's power meter and 'trainer_w' of the smart trainer, over the seconds both recorded (rides with both sources)",
     "paused_s": "time within a lap / split / activity spent stopped (no movement, power or cadence for 10 s or more) or not recording; pace, HR, power and NP are over the moving time",
     # "splits": see splits_help() — the sizes are settings
@@ -477,33 +480,41 @@ def _power(a: ActivitySummary, records: list, laps: list[Lap]) -> dict | None:
     dyn = {k: v for k, v in dyn.items() if v is not None}
     if dyn:
         out["dynamics"] = dyn
-    c = rep.comparison
-    if c is not None:
-        def row(name, meter, trainer):
-            diff = trainer - meter if meter is not None and trainer is not None else None
-            return [name, _r(meter, 0), _r(trainer, 0), _r(diff, 0), _r(diff / meter * 100, 1) if diff is not None and meter else None]
+    if rep.comparison is not None:
+        out["dual"] = _comparison(rep.comparison, "power_meter_w", "trainer_w")
+    if rep.recordings is not None:
+        out["recordings"] = _comparison(rep.recordings, "garmin_w", "app_w")
+    return {k: v for k, v in out.items() if v is not None}
 
-        rows = [row("avg_paired", c.meter_avg_w, c.trainer_avg_w)]
-        if c.meter and c.trainer:
-            rows += [row("np", c.meter.np_w, c.trainer.np_w), row("max", c.meter.max_w, c.trainer.max_w)]
-            rows += [row(f"best_{s}s", c.meter.peaks[s], c.trainer.peaks[s]) for s in power.PEAK_DURATIONS
-                     if s in c.meter.peaks and s in c.trainer.peaks]
-            rows.append(row("work_kj", c.meter.work_kj, c.trainer.work_kj))
-        columns = ("metric", "power_meter_w", "trainer_w", "diff_w", "diff_pct")
-        out["dual"] = {
-            "paired_s": _r(c.seconds, 0), "identical": c.identical or None, "lag_s": c.lag_s,
-            "correlation": _r(c.correlation, 3), "fit_slope": _r(c.slope, 3), "fit_intercept_w": _r(c.intercept, 1),
-            "gap_by_third_pct": [_r(t) for t in c.thirds_pct],
-            "comparison": _table(columns, rows),
-            "by_intensity": _table(("band", "seconds", "power_meter_w", "trainer_w", "diff_pct"), [
-                [b.name, _r(b.seconds, 0), _r(b.meter_w, 0), _r(b.trainer_w, 0), _r(b.diff_pct)] for b in c.bands
-            ]),
-            "by_lap": _table(("lap", "seconds", "power_meter_w", "trainer_w", "diff_pct"), [
-                [l.label, _r(l.seconds, 0), _r(l.meter_w, 0), _r(l.trainer_w, 0), _r(l.diff_pct)] for l in c.laps
-            ]),
-            "conclusions": c.conclusions,
-        }
-        out["dual"] = {k: v for k, v in out["dual"].items() if v is not None}
+
+def _comparison(c: "power.Comparison", ref: str, other: str) -> dict:
+    """A power comparison (power.compare) for the export: `ref` / `other` name its two
+    channels' columns."""
+    def row(name, a, b):
+        diff = b - a if a is not None and b is not None else None
+        return [name, _r(a, 0), _r(b, 0), _r(diff, 0), _r(diff / a * 100, 1) if diff is not None and a else None]
+
+    rows = [row("avg_paired", c.meter_avg_w, c.trainer_avg_w)]
+    if c.meter and c.trainer:
+        rows += [row("np", c.meter.np_w, c.trainer.np_w), row("max", c.meter.max_w, c.trainer.max_w)]
+        rows += [row(f"best_{s}s", c.meter.peaks[s], c.trainer.peaks[s]) for s in power.PEAK_DURATIONS
+                 if s in c.meter.peaks and s in c.trainer.peaks]
+        rows.append(row("work_kj", c.meter.work_kj, c.trainer.work_kj))
+    out = {
+        "paired_s": _r(c.seconds, 0), "identical": c.identical or None, "lag_s": c.lag_s,
+        "correlation": _r(c.correlation, 3), "fit_slope": _r(c.slope, 3), "fit_intercept_w": _r(c.intercept, 1),
+        "gap_by_third_pct": [_r(t) for t in c.thirds_pct],
+        "comparison": _table(("metric", ref, other, "diff_w", "diff_pct"), rows),
+        "by_intensity": _table(("band", "seconds", ref, other, "diff_pct"), [
+            [b.name, _r(b.seconds, 0), _r(b.meter_w, 0), _r(b.trainer_w, 0), _r(b.diff_pct)] for b in c.bands
+        ]),
+        "by_lap": _table(("lap", "seconds", ref, other, "diff_pct"), [
+            [l.label, _r(l.seconds, 0), _r(l.meter_w, 0), _r(l.trainer_w, 0), _r(l.diff_pct)] for l in c.laps
+        ]),
+        "conclusions": c.conclusions,
+    }
+    if c.kind == "app":
+        out["dropouts_s"] = {"garmin": c.dropouts_ref_s, "app": c.dropouts_other_s}
     return {k: v for k, v in out.items() if v is not None}
 
 

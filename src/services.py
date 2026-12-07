@@ -360,7 +360,7 @@ def sync_is_stale(max_age_minutes: int = SYNC_ON_ACCESS_MINUTES) -> bool:
 
 # The code a reprocess re-runs: when any of it changes (an app update), stored activities
 # are stale until reprocessed.
-REPROCESS_SOURCES = ("fit_parser.py", "pool_swim.py", "dedupe.py", "models.py", "routes.py", "services.py")
+REPROCESS_SOURCES = ("fit_parser.py", "pool_swim.py", "dedupe.py", "models.py", "power.py", "routes.py", "services.py")
 
 
 def parser_fingerprint() -> str:
@@ -705,11 +705,14 @@ def merge_duplicates(
 
         secondary_summaries = []
         app_recordings: list[tuple[int, int, ActivitySummary]] = []  # (rank, stream index, summary)
+        guessed: set[int] = set()  # streams whose power source is a guess (dedupe.merge_records)
         for secondary_id in secondary_ids:
             if not storage.has_fit(secondary_id):
                 continue
             secondary_fit_bytes = storage.fit_path(secondary_id).read_bytes()
             streams.append(fit_parser.parse_records(secondary_fit_bytes))
+            if any(p.power_trainer is not None for p in streams[-1]) and fit_parser.power_source_guessed(secondary_fit_bytes):
+                guessed.add(len(streams) - 1)
             # name/start_time_local only affect display fields we discard here — the
             # summary-level HR/power/ascent/speed fields come straight from the FIT
             # session message regardless.
@@ -729,9 +732,11 @@ def merge_duplicates(
             chained, geo_summary = _chain([streams[i] for _, i, _ in best], [s for _, _, s in best])
             streams.append(chained)
             geo_source = len(streams) - 1
+            if all(i in guessed for _, i, _ in best):
+                guessed.add(geo_source)
 
         if len(streams) >= 2:
-            merged_records = dedupe.merge_records(streams, geo_source)
+            merged_records = dedupe.merge_records(streams, geo_source, frozenset(guessed))
             storage.save_merged_records(primary_id, merged_records)
             if primary.route_id is None and routes_list is not None:
                 # A bike computer on a trainer has no GPS; a virtual ride's merged in has.

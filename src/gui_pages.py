@@ -773,9 +773,8 @@ class PowerPage(Page):
         self.layout_.addWidget(label(f"Power — {activity.name}", "status"))
         body = QWidget()
         column = QVBoxLayout(body)
-        c = report.comparison
-        if c is not None:
-            column.addWidget(label("Power meter vs trainer", "pageTitle"))
+        for c in report.comparisons:
+            column.addWidget(label(c.title, "pageTitle"))
             column.addWidget(label("\n".join(f"• {line}" for line in c.conclusions), wrap=True))
             column.addWidget(label(display.comparison_facts(c), "status", wrap=True))
         self.tables = []

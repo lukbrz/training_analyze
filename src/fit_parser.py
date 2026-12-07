@@ -501,6 +501,16 @@ def _power_source(devices: list[dict], app_recording: bool) -> str | None:
     return None
 
 
+def power_source_guessed(fit_bytes: bytes) -> bool:
+    """True when the file doesn't say which sensor its power came from: it lists no devices
+    at all (RideCave), so parse_records only guessed "trainer" for an app's recording. A
+    merge then checks it against the power meter (see dedupe.merge_records)."""
+    try:
+        return next(fitparse.FitFile(fit_bytes, check_crc=False).get_messages("device_info"), None) is None
+    except Exception:
+        return False
+
+
 # Developer fields naming the power's source (lower case, without spaces/underscores).
 TRAINER_POWER_FIELDS = {"trainerpower"}
 METER_POWER_FIELDS = {"powermeterpower", "pmpower"}
@@ -636,9 +646,11 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
     virtual = any(m.get_value("sub_sport") == "virtual_activity" for m in fitfile.get_messages(("sport", "session")))
     source = _power_source(devices, virtual)
     paired = [p for p in records if p.power_meter is not None and p.power_trainer is not None]
-    if source == "trainer" or (paired and sum(p.power_meter == p.power_trainer for p in paired) >= 0.95 * len(paired)):
+    same = paired and sum(p.power_meter == p.power_trainer for p in paired) >= 0.95 * len(paired)
+    if same or (source == "trainer" and not paired):
         # TrainingPeaks Virtual's "Powermeter Power" is whatever it paired as the power meter —
         # the trainer's own power broadcast when no other meter is connected (same reading).
+        # When its "Trainer Power" beside it differs, the two are a real meter and trainer.
         for point in records:
             point.power_meter = None
     if source is not None:
@@ -659,7 +671,7 @@ def parse_records(fit_bytes: bytes) -> list[RecordPoint]:
 
 
 # Bump whenever parse_records() output changes, so stale caches are rebuilt rather than reused.
-RECORDS_CACHE_VERSION = 4
+RECORDS_CACHE_VERSION = 5
 _CACHED_FIELDS = (
     "distance_m", "heart_rate", "power", "speed_mps", "lat", "lon", "altitude_m",
     "cadence", "stance_time_ms", "vertical_oscillation_mm", "vertical_ratio_pct", "step_length_mm", "incline_pct",
@@ -952,6 +964,7 @@ def _lerp_record(prev: RecordPoint, nxt: RecordPoint, frac: float) -> RecordPoin
         incline_pct=lerp(prev.incline_pct, nxt.incline_pct),
         power_meter=lerp(prev.power_meter, nxt.power_meter),
         power_trainer=lerp(prev.power_trainer, nxt.power_trainer),
+        power_meter_app=lerp(prev.power_meter_app, nxt.power_meter_app),
         wbal_kj=lerp(prev.wbal_kj, nxt.wbal_kj),
     )
 

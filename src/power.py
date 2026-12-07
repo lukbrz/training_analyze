@@ -14,6 +14,10 @@ wherever there is one, so all the ride's metrics use the meter.
 - compare(): both sources side by side when the ride has both — average gap in W and %,
   how it changes with intensity and over the ride (drift), the trainer's lag, peaks per
   source, a linear fit — and plain-language conclusions from it.
+- The same power meter recorded twice — by the bike computer and by a riding app that also
+  took power from it (RecordPoint.power_meter_app): compare(other="power_meter_app") shows
+  how the two recordings differ (gap, dropouts, lag, peaks); same_meter() tells such an app
+  recording from a trainer's when the app's file doesn't say which sensor it used.
 """
 
 import math
@@ -37,6 +41,9 @@ MIN_BAND_S = 60  # an intensity band with less than this much riding isn't compa
 AGREE_PCT = 1.5  # power meters and trainers are specified to ±1-2%
 DRIVETRAIN_LOSS_PCT = (1.5, 5.0)  # a trainer measuring after the chain reads this much lower
 LAG_RANGE_S = 5
+SAME_METER_PCT = 1.0  # one meter recorded twice agrees within this (overall, and per 30 s median)
+RECORDING_AGREE_PCT = 1.0  # two recordings of one meter differing by more than this: worth a look
+DROPOUT_W = 50  # one recording at 0 W (or none) while the other has more than this: a dropout
 
 
 def peak_label(seconds: int) -> str:
@@ -125,7 +132,10 @@ class LapRow:
 
 @dataclass
 class Comparison:
-    """The power meter against the trainer, over the seconds both recorded while riding."""
+    """The power meter against the trainer (kind "trainer"), or the power meter as the bike
+    computer recorded it against the same meter as the riding app did (kind "app"), over the
+    seconds both recorded while riding. The fields keep the first case's names: "meter" is
+    the reference, "trainer" the other channel."""
     seconds: float
     meter: PowerSummary
     trainer: PowerSummary
@@ -140,6 +150,19 @@ class Comparison:
     laps: list[LapRow] = field(default_factory=list)
     identical: bool = False
     conclusions: list[str] = field(default_factory=list)
+    kind: str = "trainer"  # or "app"
+    # Seconds one recording had no reading (none, or 0 W) while the other had over DROPOUT_W.
+    dropouts_ref_s: int = 0
+    dropouts_other_s: int = 0
+
+    @property
+    def names(self) -> tuple[str, str]:
+        """Display names of the reference and the other channel."""
+        return ("Garmin", "App") if self.kind == "app" else ("Power meter", "Trainer")
+
+    @property
+    def title(self) -> str:
+        return "Power meter: Garmin vs app" if self.kind == "app" else "Power meter vs trainer"
 
     @property
     def diff_w(self) -> float:
@@ -158,7 +181,12 @@ class PowerReport:
     wbal_min_kj: float | None = None
     wbal_start_kj: float | None = None
     wbal_estimated: bool = False  # computed here (CP = FTP, W' = 20 kJ), not by the bike computer
-    comparison: Comparison | None = None
+    comparison: Comparison | None = None  # power meter vs trainer
+    recordings: Comparison | None = None  # the power meter: bike computer vs riding app
+
+    @property
+    def comparisons(self) -> list[Comparison]:
+        return [c for c in (self.recordings, self.comparison) if c is not None]
 
 
 # --- Helpers --------------------------------------------------------------------------------
@@ -342,17 +370,78 @@ def _lag(meter: list[float], trainer: list[float]) -> tuple[int, float | None]:
     return best, best_r
 
 
-def _pairs(records: list[RecordPoint], lag: int) -> list[tuple[RecordPoint, float, float]]:
-    """(record, meter W, trainer W at lag seconds later) over moving records with both."""
-    trainer_at = {r.timestamp_utc.replace(microsecond=0): r.power_trainer for r in records if r.power_trainer is not None}
+def _pairs(records: list[RecordPoint], lag: int, other: str = "power_trainer") -> list[tuple[RecordPoint, float, float]]:
+    """(record, meter W, the other channel's W at lag seconds later) over moving records
+    with both."""
+    other_at = {r.timestamp_utc.replace(microsecond=0): getattr(r, other) for r in records if getattr(r, other) is not None}
     out = []
     for r in records:
         if r.power_meter is None:
             continue
-        t = trainer_at.get(r.timestamp_utc.replace(microsecond=0) + timedelta(seconds=lag))
+        t = other_at.get(r.timestamp_utc.replace(microsecond=0) + timedelta(seconds=lag))
         if t is not None and (r.power_meter or t):
             out.append((r, float(r.power_meter), float(t)))
     return out
+
+
+def same_meter(reference: list[RecordPoint], ref_attr: str, candidate: list[RecordPoint], attr: str) -> bool:
+    """Whether `candidate`'s power (`attr`) is the reference's power meter recorded a second
+    time rather than a trainer: over the seconds both have power (dropouts left out) it agrees
+    within SAME_METER_PCT on average and in the median 30 s block. Two recordings of one meter
+    agree to a few tenths of a percent; a trainer reads 1.5-5% under the meter (drivetrain
+    loss) — one within 1% of it would be taken for the meter. A few minutes together needed."""
+    start = max(reference[0].timestamp_utc, candidate[0].timestamp_utc) if reference and candidate else None
+    end = min(reference[-1].timestamp_utc, candidate[-1].timestamp_utc) if start else None
+    if start is None or (end - start).total_seconds() < 180:
+        return False
+    n = int((end - start).total_seconds()) + 1
+
+    def series(records, name):
+        out = [None] * n
+        for r in records:
+            value = getattr(r, name)
+            i = int((r.timestamp_utc - start).total_seconds())
+            if value is not None and 0 <= i < n:
+                out[i] = float(value)
+        return out
+
+    a, b = series(reference, ref_attr), series(candidate, attr)
+    lag, _ = _lag([x or 0.0 for x in a], [x or 0.0 for x in b])
+    pairs = [(x, b[i + lag]) for i, x in enumerate(a) if 0 <= i + lag < n and x and b[i + lag]]
+    if len(pairs) < 180:
+        return False
+    total_a = sum(x for x, _ in pairs)
+    if abs(sum(y for _, y in pairs) / total_a - 1) * 100 > SAME_METER_PCT:
+        return False
+    blocks = [pairs[i: i + 30] for i in range(0, len(pairs) - 29, 30)]
+    gaps = [abs(sum(y for _, y in blk) / sum(x for x, _ in blk) - 1) * 100 for blk in blocks if sum(x for x, _ in blk)]
+    return bool(gaps) and statistics.median(gaps) <= SAME_METER_PCT
+
+
+def _without_dropouts(pairs: list[tuple[RecordPoint, float, float]]) -> list[tuple[RecordPoint, float, float]]:
+    return [(r, m, t) for r, m, t in pairs if not ((not m and t > DROPOUT_W) or (not t and m > DROPOUT_W))]
+
+
+def _dropouts(records: list[RecordPoint], lag: int, other: str) -> tuple[int, int]:
+    """Seconds over the stretch both recorded where the reference had no reading (none or 0 W)
+    while the other had over DROPOUT_W, and the other way round."""
+    ref = {r.timestamp_utc.replace(microsecond=0): r.power_meter for r in records}
+    oth = {r.timestamp_utc.replace(microsecond=0) - timedelta(seconds=lag): getattr(r, other) for r in records}
+    ref_times = [t for t, v in ref.items() if v is not None]
+    oth_times = [t for t, v in oth.items() if v is not None]
+    if not ref_times or not oth_times:
+        return 0, 0
+    start, end = max(min(ref_times), min(oth_times)), min(max(ref_times), max(oth_times))
+    ref_missing = other_missing = 0
+    for t in set(ref) | set(oth):
+        if not start <= t <= end:
+            continue
+        m, o = ref.get(t) or 0, oth.get(t) or 0
+        if not m and o > DROPOUT_W:
+            ref_missing += 1
+        elif not o and m > DROPOUT_W:
+            other_missing += 1
+    return ref_missing, other_missing
 
 
 def _fit(xs: list[float], ys: list[float]) -> tuple[float | None, float | None]:
@@ -364,16 +453,19 @@ def _fit(xs: list[float], ys: list[float]) -> tuple[float | None, float | None]:
 
 
 def compare(records: list[RecordPoint], ftp: float | None = None, weight_kg: float | None = None,
-            laps: list[tuple[str, list[RecordPoint]]] = ()) -> Comparison | None:
-    """The two sources compared over the ride; None unless it has both for at least a few
-    minutes. `laps`: (label, the lap's records) to compare lap by lap."""
+            laps: list[tuple[str, list[RecordPoint]]] = (), other: str = "power_trainer") -> Comparison | None:
+    """The power meter against `other` — the trainer ("power_trainer"), or the riding app's
+    recording of the same meter ("power_meter_app") — over the ride; None unless it has both
+    for at least a few minutes. `laps`: (label, the lap's records) to compare lap by lap."""
     moving = metrics.moving(records)
-    both = [r for r in moving if r.power_meter is not None and r.power_trainer is not None]
+    both = [r for r in moving if r.power_meter is not None and getattr(r, other) is not None]
     if len(both) < 180:
         return None
-    meter_series, trainer_series = _per_second(moving, "power_meter"), _per_second(moving, "power_trainer")
+    meter_series, trainer_series = _per_second(moving, "power_meter"), _per_second(moving, other)
     lag, correlation = _lag(meter_series, trainer_series)
-    pairs = _pairs(moving, lag)
+    pairs = _pairs(moving, lag, other)
+    if other == "power_meter_app":  # (a dropout is counted on its own, not as a gap in the readings)
+        pairs = _without_dropouts(pairs)
     if not pairs:
         return None
     meter_avg = statistics.fmean(m for _, m, _ in pairs)
@@ -406,7 +498,9 @@ def compare(records: list[RecordPoint], ftp: float | None = None, weight_kg: flo
 
     lap_rows = []
     for label, lap_records in laps:
-        lap_pairs = _pairs(metrics.moving(lap_records), lag)
+        lap_pairs = _pairs(metrics.moving(lap_records), lag, other)
+        if other == "power_meter_app":
+            lap_pairs = _without_dropouts(lap_pairs)
         if len(lap_pairs) >= 20:
             lap_rows.append(LapRow(label, len(lap_pairs), statistics.fmean(m for _, m, _ in lap_pairs),
                                    statistics.fmean(t for _, _, t in lap_pairs)))
@@ -414,11 +508,13 @@ def compare(records: list[RecordPoint], ftp: float | None = None, weight_kg: flo
     out = Comparison(
         seconds=len(pairs),
         meter=summarize(records, "power_meter", ftp, weight_kg),
-        trainer=summarize(records, "power_trainer", ftp, weight_kg),
+        trainer=summarize(records, other, ftp, weight_kg),
         meter_avg_w=meter_avg, trainer_avg_w=trainer_avg, lag_s=lag, correlation=correlation,
         slope=slope, intercept=intercept, thirds_pct=thirds, bands=bands, laps=lap_rows, identical=identical,
+        kind="app" if other == "power_meter_app" else "trainer",
     )
-    out.conclusions = conclusions(out, dynamics(records))
+    out.dropouts_ref_s, out.dropouts_other_s = _dropouts(moving, lag, other)
+    out.conclusions = recording_conclusions(out) if out.kind == "app" else conclusions(out, dynamics(records))
     return out
 
 
@@ -484,6 +580,61 @@ def conclusions(c: Comparison, dyn: Dynamics | None = None) -> list[str]:
     return out
 
 
+def recording_conclusions(c: Comparison) -> list[str]:
+    """What the comparison of one power meter's two recordings says: how far apart they are
+    and why — dropouts, a lag, peaks averaged differently — and which recording counts."""
+    if c.identical:
+        return ["Garmin and the app recorded the same readings second for second.",
+                "The ride's metrics use Garmin's recording."]
+    out = []
+    d, dw = round(c.diff_pct, 1) + 0.0, round(c.diff_w) + 0  # (+ 0: no "-0")
+    if abs(d) <= RECORDING_AGREE_PCT:
+        out.append(f"Garmin and the app recorded the same power meter, and agree: the app's average is {d:+.1f}% "
+                   f"({dw:+.0f} W) from Garmin's at {c.meter_avg_w:.0f} W. What difference there is comes from "
+                   f"recording — when each one samples the meter, and how it fills a missed reading — not from the meter.")
+    else:
+        side = "higher" if d > 0 else "lower"
+        out.append(f"The app's recording of the power meter reads {abs(d):.1f}% ({abs(dw):.0f} W) {side} than Garmin's, "
+                   f"at {c.meter_avg_w:.0f} W — more than recording the same meter twice explains (a few tenths of a "
+                   f"percent). Look for dropouts below, or an app that smooths, scales or corrects the power it shows.")
+    ref, other = c.dropouts_ref_s, c.dropouts_other_s
+    if ref or other:
+        parts = []
+        if other:
+            parts.append(f"the app for {format_seconds(other)}")
+        if ref:
+            parts.append(f"Garmin for {format_seconds(ref)}")
+        out.append(f"Dropouts: no reading (or 0 W) while the other recording had power — {' and '.join(parts)}. "
+                   f"Each is a lost connection to the meter (Bluetooth range, or the meter's single Bluetooth "
+                   f"connection taken); ANT+ on the bike computer usually holds better.")
+    else:
+        out.append("No dropouts: both had a reading from the meter all the way.")
+    if c.lag_s:
+        later, earlier, by = ("app", "Garmin's", c.lag_s) if c.lag_s > 0 else ("Garmin", "the app's", -c.lag_s)
+        out.append(f"The {later}'s readings come about {by} s later than {earlier} (recording delay or clocks): "
+                   f"compared here after lining them up.")
+    m5 = c.meter.peaks.get(5) if c.meter else None
+    t5 = c.trainer.peaks.get(5) if c.trainer else None
+    if m5 and t5:
+        gap = (t5 - m5) / m5 * 100
+        if abs(gap) > 3:
+            out.append(f"Short peaks differ more than the average: best 5 s {m5:.0f} W on Garmin, {t5:.0f} W on the app "
+                       f"({gap:+.0f}%) — the two average the meter's readings differently.")
+        else:
+            out.append(f"Peaks match: best 5 s {m5:.0f} W on Garmin, {t5:.0f} W on the app.")
+    drift = c.thirds_pct[-1] - c.thirds_pct[0]
+    if abs(drift) > 1.5:
+        out.append(f"The gap moved from {c.thirds_pct[0]:+.1f}% in the first third to {c.thirds_pct[-1]:+.1f}% in "
+                   f"the last: one recording lost more readings as the ride went on.")
+    out.append("The ride's metrics (NP, TSS, peaks, W/kg) use Garmin's recording.")
+    return out
+
+
+def format_seconds(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min {seconds % 60:02d} s"
+
+
 # --- The whole report ---------------------------------------------------------------------------
 
 
@@ -515,6 +666,7 @@ def report(records: list[RecordPoint], day: str, laps: list[tuple[str, list[Reco
         estimated = wprime_balance(metrics.moving(records), ftp)
         out.wbal_start_kj, out.wbal_min_kj, out.wbal_estimated = DEFAULT_WPRIME_J / 1000, min(estimated), True
     out.comparison = compare(records, ftp, weight, laps)
+    out.recordings = compare(records, ftp, weight, laps, other="power_meter_app")
     return out
 
 

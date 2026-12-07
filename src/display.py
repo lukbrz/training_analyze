@@ -761,9 +761,14 @@ def activity_metrics_text(m, pause: Stat | None = None, incline: Stat | None = N
 
 POWER_METRIC_COLUMNS = ("Metric", "Value", "Note")
 PEAK_COLUMNS = ("Duration", "Power", "W/kg", "% FTP")
-PEAK_COMPARE_COLUMNS = ("Metric", "Power meter", "Trainer", "Δ W", "Δ %")
-BAND_COLUMNS = ("Intensity", "Time", "Power meter", "Trainer", "Δ W", "Δ %")
-LAP_POWER_COLUMNS = ("Lap", "Time", "Power meter", "Trainer", "Δ W", "Δ %")
+# Comparison tables; the two channels' columns are named by the comparison (Comparison.names).
+PEAK_COMPARE_COLUMNS = ("Metric", "{0}", "{1}", "Δ W", "Δ %")
+BAND_COLUMNS = ("Intensity", "Time", "{0}", "{1}", "Δ W", "Δ %")
+LAP_POWER_COLUMNS = ("Lap", "Time", "{0}", "{1}", "Δ W", "Δ %")
+
+
+def _named(columns: tuple[str, ...], c) -> tuple[str, ...]:
+    return tuple(name.format(*c.names) for name in columns)
 
 
 @dataclass
@@ -783,7 +788,7 @@ def _angle_span(span) -> str:
 
 def power_stats(rep) -> list[Stat]:
     """The ride's headline power tiles: NP, TSS, work, W/kg and — with both sources — the
-    trainer against the power meter."""
+    trainer against the power meter, or the app's recording of the meter against Garmin's."""
     if rep is None:
         return []
     m = rep.main
@@ -798,6 +803,12 @@ def power_stats(rep) -> list[Stat]:
     if m.weight_kg:
         stats.append(Stat("W/kg", f"{m.per_kg(m.np_w or m.avg_w):.2f}", "NP" if m.np_w else "avg", "",
                           f"{m.weight_kg:.1f} kg · 20 min {m.per_kg(m.peaks[1200]):.2f}" if 1200 in m.peaks else f"{m.weight_kg:.1f} kg"))
+    c = rep.recordings
+    if c is not None and not c.identical:
+        dropouts = c.dropouts_ref_s + c.dropouts_other_s
+        color = "green" if abs(c.diff_pct) <= power.RECORDING_AGREE_PCT and not dropouts else "yellow"
+        stats.append(Stat("App vs Garmin", f"{round(c.diff_pct, 1) + 0.0:+.1f}", "%", color,
+                          f"{round(c.diff_w) + 0:+d} W · " + (f"dropouts {power.format_seconds(dropouts)}" if dropouts else "no dropouts")))
     c = rep.comparison
     if c is not None and not c.identical:
         color = "green" if abs(c.diff_pct) <= 1.5 or -5 <= c.diff_pct < 0 else "yellow"
@@ -865,7 +876,8 @@ def power_peak_rows(rep) -> list[tuple[str, ...]]:
 def _delta(meter: float | None, trainer: float | None) -> tuple[str, str]:
     if meter is None or trainer is None:
         return "–", "–"
-    return f"{trainer - meter:+.0f}", f"{(trainer - meter) / meter * 100:+.1f}" if meter else "–"
+    diff = trainer - meter
+    return f"{round(diff) + 0:+d}", f"{round(diff / meter * 100, 1) + 0.0:+.1f}" if meter else "–"  # (+ 0: no "-0")
 
 
 def power_tables(rep) -> list[Table]:
@@ -875,9 +887,14 @@ def power_tables(rep) -> list[Table]:
         return []
     tables = [Table("Power metrics", POWER_METRIC_COLUMNS, power_metric_rows(rep)),
               Table("Peak power", PEAK_COLUMNS, power_peak_rows(rep))]
-    c = rep.comparison
-    if c is None:
-        return tables
+    for c in rep.comparisons:
+        tables += comparison_tables(c)
+    return tables
+
+
+def comparison_tables(c) -> list[Table]:
+    """One comparison's tables: overall (averages, NP, peaks, work), by intensity, by lap."""
+    tables = []
     rows = [("Average (paired seconds)", _w(c.meter_avg_w), _w(c.trainer_avg_w), *_delta(c.meter_avg_w, c.trainer_avg_w))]
     if c.meter and c.trainer:
         rows.append(("Normalized power", _w(c.meter.np_w), _w(c.trainer.np_w), *_delta(c.meter.np_w, c.trainer.np_w)))
@@ -887,13 +904,16 @@ def power_tables(rep) -> list[Table]:
                 rows.append((f"Best {power.peak_label(s)}", _w(c.meter.peaks[s]), _w(c.trainer.peaks[s]),
                              *_delta(c.meter.peaks[s], c.trainer.peaks[s])))
         rows.append(("Work", f"{c.meter.work_kj:.0f} kJ", f"{c.trainer.work_kj:.0f} kJ", *_delta(c.meter.work_kj, c.trainer.work_kj)))
-    tables.append(Table("Power meter vs trainer", PEAK_COMPARE_COLUMNS, rows))
+    if c.kind == "app":
+        rows.append(("Dropouts", power.format_seconds(c.dropouts_ref_s), power.format_seconds(c.dropouts_other_s), "", ""))
+    tables.append(Table(c.title, _named(PEAK_COMPARE_COLUMNS, c), rows))
     if c.bands:
-        tables.append(Table("By intensity (power meter's 10 s average)", BAND_COLUMNS, [
+        reference = "Garmin's" if c.kind == "app" else "power meter's"
+        tables.append(Table(f"{c.title}: by intensity ({reference} 10 s average)", _named(BAND_COLUMNS, c), [
             (b.name, format_duration(b.seconds), _w(b.meter_w), _w(b.trainer_w), *_delta(b.meter_w, b.trainer_w)) for b in c.bands
         ]))
     if c.laps:
-        tables.append(Table("By lap", LAP_POWER_COLUMNS, [
+        tables.append(Table(f"{c.title}: by lap", _named(LAP_POWER_COLUMNS, c), [
             (l.label, format_duration(l.seconds), _w(l.meter_w), _w(l.trainer_w), *_delta(l.meter_w, l.trainer_w)) for l in c.laps
         ]))
     return tables
@@ -901,11 +921,13 @@ def power_tables(rep) -> list[Table]:
 
 def comparison_facts(c) -> str:
     """One line of the comparison's raw figures: overlap, lag, correlation, fit, drift."""
-    parts = [f"{format_duration(c.seconds)} recorded by both", f"trainer lag {c.lag_s} s"]
+    ref, other = (name.lower() for name in c.names)
+    ref = "Garmin" if c.kind == "app" else ref
+    parts = [f"{format_duration(c.seconds)} recorded by both", f"{other} lag {c.lag_s} s"]
     if c.correlation is not None:
         parts.append(f"r = {c.correlation:.3f}")
     if c.slope is not None:
-        parts.append(f"trainer ≈ {c.slope:.3f} × meter {c.intercept:+.1f} W")
+        parts.append(f"{other} ≈ {c.slope:.3f} × {ref} {c.intercept:+.1f} W")
     parts.append("gap by thirds " + " / ".join(f"{t:+.1f}%" for t in c.thirds_pct))
     return " · ".join(parts)
 
@@ -915,9 +937,8 @@ def power_text(rep) -> str:
     if rep is None:
         return "No power data in this activity."
     out = []
-    c = rep.comparison
-    if c is not None:
-        out.append("POWER METER vs TRAINER")
+    for c in rep.comparisons:
+        out.append(c.title.upper())
         out += [f"• {line}" for line in c.conclusions]
         out.append(comparison_facts(c))
         out.append("")

@@ -85,6 +85,9 @@ class RecordPoint:
     # the activity's main channel, which is one of the two (the meter, when there is one).
     power_meter: float | None = None
     power_trainer: float | None = None
+    # The same power meter as a second recording read it — the riding app's, when both the
+    # bike computer and the app took power from the meter (merged rides; see dedupe).
+    power_meter_app: float | None = None
     # Cycling dynamics from the power meter: left leg's share of the total in % (dual-sided
     # meters only), platform centre offset per pedal in mm, and the power phase (the crank arc
     # producing positive power) and its peak, as start / end crank angles in degrees.
@@ -107,7 +110,7 @@ class RecordPoint:
 
 # The power-meter fields above, in order (merged, cached and interpolated like the rest).
 POWER_FIELDS = (
-    "power_meter", "power_trainer", "balance_left_pct", "pco_left_mm", "pco_right_mm",
+    "power_meter", "power_trainer", "power_meter_app", "balance_left_pct", "pco_left_mm", "pco_right_mm",
     "phase_left_start", "phase_left_end", "phase_right_start", "phase_right_end",
     "peak_left_start", "peak_left_end", "peak_right_start", "peak_right_end", "standing", "wbal_kj",
 )
