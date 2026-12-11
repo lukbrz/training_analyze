@@ -872,7 +872,7 @@ class LapsScreen(ContextMenuMixin, Screen):
         if report is None:
             self.notify("No ride power in this activity (power metrics are for rides)", severity="warning")
             return
-        self.app.push_screen(PowerScreen(self.activity, report))
+        self.app.push_screen(PowerScreen(self.activity, report, self.session.power_charts()))
 
     def action_phase_metrics(self) -> None:
         try:
@@ -964,7 +964,7 @@ class ChartPlot(PlotextPlot):
                              color=[_series_rgb(n + 1) for n in range(len(chart.series))])
         else:
             for n, s in enumerate(chart.series):
-                plt.plot(s.xs, s.ys, label=s.label, color=_series_rgb(n))
+                plt.plot(s.xs, s.ys, label=s.label, color=_series_rgb(n if s.color is None else s.color))
             if chart.zero_line and not chart.empty:
                 plt.hline(0, _rgb("comment"))
         plt.title(chart.title if not chart.empty else f"{chart.title} — no data")
@@ -1154,19 +1154,29 @@ class PowerScreen(Screen):
     BINDINGS = [
         Binding("escape", "back", "Back", priority=True),
         Binding("y", "copy", "Copy"),
+        Binding("g", "charts", "Sources chart"),
     ]
 
-    def __init__(self, activity: ActivitySummary, report) -> None:
+    def __init__(self, activity: ActivitySummary, report, charts: list = ()) -> None:
         super().__init__()
         self.activity = activity
         self.text = display.power_text(report)
+        self.charts = list(charts)  # the sources over the ride (session.power_charts)
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static(f"Power — {self.activity.name}")
+        hint = " · g: the sources over the ride" if self.charts else ""
+        yield Static(f"Power — {self.activity.name}{hint}")
         with VerticalScroll():
             yield Static(self.text, markup=False)
         yield Footer()
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        return bool(self.charts) if action == "charts" else True
+
+    def action_charts(self) -> None:
+        if self.charts:
+            self.app.push_screen(EffortCompareScreen(f"Power sources — {self.activity.name}", self.charts))
 
     def action_copy(self) -> None:
         _copy_to_clipboard(self, self.text, "power report")
@@ -1499,7 +1509,8 @@ class LeaderboardScreen(Screen):
 
 
 class EffortCompareScreen(ChartsScreen):
-    """Leaderboard efforts against the fastest one along the route (compare.effort_charts)."""
+    """Charts stacked (compare.Chart): leaderboard efforts against the fastest one along the
+    route (compare.effort_charts), or a ride's power sources (compare.power_source_charts)."""
 
     BINDINGS = [Binding("escape", "back", "Back", priority=True)]
 

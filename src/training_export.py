@@ -28,7 +28,7 @@ import training_load as tl
 from models import ActivitySummary, Lap, format_speed_or_pace
 
 FORMAT = "training_analyze/export"
-VERSION = 8
+VERSION = 9
 # What can be exported: 0 = this week so far (Monday to today), else that many complete
 # Monday-Sunday weeks ending last Sunday.
 CHOICES = (0, 1, 4, 12, 24)
@@ -58,7 +58,9 @@ UNITS = {
              "the same power meter was recorded twice, by Garmin and by a riding app paired with it too: the same tables with garmin_w / app_w "
              "(app minus Garmin), dropouts (seconds each had no reading while the other had power) and conclusions — a difference here is "
              "the recording's, not the meter's",
-    "meter_w": "lap / split average of the bike's power meter and 'trainer_w' of the smart trainer, over the seconds both recorded (rides with both sources)",
+    "meter_w": "lap / split average of the bike's power meter as Garmin recorded it, 'trainer_w' of the smart trainer and 'app_w' of the "
+               "same power meter as the riding app recorded it, over the seconds all of them recorded (rides with two or three sources; "
+               "a recording's dropouts left out)",
     "paused_s": "time within a lap / split / activity spent stopped (no movement, power or cadence for 10 s or more) or not recording; pace, HR, power and NP are over the moving time",
     # "splits": see splits_help() — the sizes are settings
     "climbs": "an activity's uphill stretches found on its elevation profile: rides >= 500 m and +20 m, runs/hikes >= 150 m and +10 m, "
@@ -241,7 +243,7 @@ FOOT_COLUMNS = (
 )
 RIDE_COLUMNS = (
     "split", "start_local", "duration_s", "paused_s", "distance_m", "speed", "avg_hr", "min_hr", "max_hr",
-    "avg_power_w", "np_w", "meter_w", "trainer_w", "balance_left_pct", "cadence_rpm", "ascent_m", "descent_m",
+    "avg_power_w", "np_w", "meter_w", "trainer_w", "app_w", "balance_left_pct", "cadence_rpm", "ascent_m", "descent_m",
 )
 
 
@@ -273,6 +275,7 @@ def _segment(segment: Lap, sport: str, records: list) -> dict:
         "avg_power_w": _r(power, 0), "np_w": _r(stats.get("np_w"), 0),
         "meter_w": None if foot else _r(stats.get("meter_w"), 0),
         "trainer_w": None if foot else _r(stats.get("trainer_w"), 0),
+        "app_w": None if foot else _r(stats.get("app_w"), 0),
         "balance_left_pct": None if foot else _r(stats.get("balance_left_pct")),
         ("cadence_spm" if foot else "cadence_rpm"): _r(stats.get("cadence"), 0),
         "ground_contact_ms": _r(stats.get("ground_contact_ms"), 0),

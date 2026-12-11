@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 import climbs
+import compare
 import display
 import fit_parser
 import intervals
@@ -534,6 +535,11 @@ class LapsSession:
             laps = power.lap_slices(storage.load_laps(self.activity.activity_id), records, self.utc_offset or timedelta())
             self._power = (power.report(records, self.activity.start_time_local[:10], laps),)
         return self._power[0]
+
+    def power_charts(self) -> "list[compare.Chart]":
+        """The ride's power sources over the ride and their gap to the power meter
+        (compare.power_source_charts); [] with one source. Records must be loaded."""
+        return compare.power_source_charts(self.records or [], self.power_report())
 
     def power_stats(self) -> list[display.Stat]:
         """The headline power tiles (display.power_stats); records must be loaded."""

@@ -7,13 +7,19 @@ Two comparisons:
 - efforts of a route's leaderboard (`m` marks, `c` compares): the time gap to the fastest
   effort along the distance, and the time lost or gained on each stage of it.
 
+And one ride's power sources over the ride (power tab): the power meter as the bike computer
+recorded it, the riding app's recording of the same meter and the trainer, and each one's
+gap to the meter.
+
 The front ends only draw the Chart objects built here.
 """
 
+import math
 from bisect import bisect_left
 from dataclasses import dataclass, field
 
 import fit_parser
+import power
 from models import Lap
 
 # --- Charts as data ----------------------------------------------------------------------
@@ -24,6 +30,7 @@ class Series:
     label: str
     xs: list[float]
     ys: list[float]
+    color: int | None = None  # index into the front end's series colours; None: the series' position
 
 
 @dataclass
@@ -259,4 +266,61 @@ def effort_charts(reference, reference_rank: int, others: list[tuple[int, object
         Chart(f"Gap to {ref_label} — seconds behind (+) / ahead (−)", gap_series, x_label, "s", zero_line=True),
         Chart(f"Time lost (+) / gained (−) per {_distance_text(step, step >= 1000)} stage vs {ref_label}", stage_series,
               "Stage ending at", "s", kind="bar", categories=categories, zero_line=True),
+    ]
+
+
+# --- Power sources of one ride ----------------------------------------------------------------
+
+SOURCE_SMOOTHING_S = 30
+SOURCE_GAP_SMOOTHING_S = 60
+MAX_CHART_POINTS = 1500  # a series is thinned to about this many points (a 5 h ride is 18000 s)
+
+
+def _thin(series: Series) -> Series:
+    step = math.ceil(len(series.xs) / MAX_CHART_POINTS) if series.xs else 1
+    return Series(series.label, series.xs[::step], series.ys[::step], series.color)
+
+
+def power_source_charts(records, report) -> list[Chart]:
+    """The ride's power sources over the ride, in minutes from its start: each source's power
+    (30 s averages) and each other source's gap to the power meter as the bike computer
+    recorded it (60 s averages, over the seconds with both, dropouts left out; a stop, all at
+    0 W, reads as no gap rather than a line drawn across it). The app's
+    and the trainer's readings are moved back by their lag (power.Comparison.lag_s), so each
+    point is the same moment for all. [] unless the ride has two sources (power.report)."""
+    if report is None or not report.comparisons or not records:
+        return []
+    t0 = records[0].timestamp_utc
+    reference = report.comparisons[0].names[0]  # "Garmin" beside an app's recording, else "Power meter"
+    channels = [("power_meter", reference, 0)]
+    if report.recordings is not None:
+        channels.append(("power_meter_app", "App", report.recordings.lag_s))
+    if report.comparison is not None:
+        channels.append(("power_trainer", "Trainer", report.comparison.lag_s))
+
+    lines = []
+    for color, (attr, label, lag) in enumerate(channels):
+        points = [((r.timestamp_utc - t0).total_seconds() - lag, getattr(r, attr)) for r in records if getattr(r, attr) is not None]
+        ts = [t for t, _ in points]
+        lines.append(_thin(Series(label, [t / 60 for t in ts], smooth(ts, [float(w) for _, w in points], SOURCE_SMOOTHING_S), color)))
+
+    def second(record, lag: int = 0) -> int:
+        return round((record.timestamp_utc - t0).total_seconds()) - lag
+
+    meter = {second(r): r.power_meter for r in records if r.power_meter is not None}
+    gaps = []
+    for color, (attr, label, lag) in enumerate(channels[1:], 1):
+        other = {second(r, lag): getattr(r, attr) for r in records if getattr(r, attr) is not None}
+        ts, ys = [], []
+        for t in sorted(meter.keys() & other.keys()):
+            m, o = meter[t], other[t]
+            if (not m and o > power.DROPOUT_W) or (not o and m > power.DROPOUT_W):
+                continue
+            ts.append(float(t))
+            ys.append(float(o) - float(m))
+        gaps.append(_thin(Series(label, [t / 60 for t in ts], smooth(ts, ys, SOURCE_GAP_SMOOTHING_S), color)))
+    return [
+        Chart(f"Power by source (W) · {SOURCE_SMOOTHING_S} s average", lines, "Minutes", "W"),
+        Chart(f"Gap to {reference if reference == 'Garmin' else 'the power meter'} (W) · {SOURCE_GAP_SMOOTHING_S} s average, "
+              f"dropouts left out", gaps, "Minutes", "W", zero_line=True),
     ]

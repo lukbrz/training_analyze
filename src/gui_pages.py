@@ -658,7 +658,7 @@ class LapsPage(Page):
         if report is None:
             self.notify("No ride power in this activity (power metrics are for rides)", "warning")
             return
-        self.window_.push(PowerPage(self.window_, self.activity, report))
+        self.window_.push(PowerPage(self.window_, self.activity, report, self.session.power_charts()))
 
     def histograms(self) -> None:
         try:
@@ -768,7 +768,7 @@ class PowerPage(Page):
     """The ride's power metrics, peak powers and — with both a power meter and a trainer
     recorded — their comparison and what it says (see power.py)."""
 
-    def __init__(self, window, activity: ActivitySummary, report) -> None:
+    def __init__(self, window, activity: ActivitySummary, report, charts: list = ()) -> None:
         super().__init__(window)
         self.layout_.addWidget(label(f"Power — {activity.name}", "status"))
         body = QWidget()
@@ -777,6 +777,11 @@ class PowerPage(Page):
             column.addWidget(label(c.title, "pageTitle"))
             column.addWidget(label("\n".join(f"• {line}" for line in c.conclusions), wrap=True))
             column.addWidget(label(display.comparison_facts(c), "status", wrap=True))
+        if charts:  # the sources over the ride (session.power_charts); a click enlarges one
+            stack = ChartStack(len(charts))
+            stack.setMinimumHeight(300 * len(charts))
+            stack.draw(list(charts))
+            column.addWidget(stack)
         self.tables = []
         for table in display.power_tables(report):
             column.addWidget(label(table.title, "pageTitle"))

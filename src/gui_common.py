@@ -375,10 +375,11 @@ def plot_lines(
     for axis, align in ((x_axis, Qt.AlignmentFlag.AlignBottom), (y_axis, Qt.AlignmentFlag.AlignLeft)):
         style_axis(axis)
         chart.addAxis(axis, align)
-    all_x = [x for _, xs, _ in series_list for x in xs]
-    all_y = [y for _, _, ys in series_list for y in ys]
-    for i, (name, xs, ys) in enumerate(series_list):
-        series = line_series(name, xs, ys, SERIES_COLORS[i % len(SERIES_COLORS)], width=1.6)
+    all_x = [x for _, xs, _, *_ in series_list for x in xs]
+    all_y = [y for _, _, ys, *_ in series_list for y in ys]
+    for i, (name, xs, ys, *color) in enumerate(series_list):  # (an optional 4th: the colour's index)
+        n = color[0] if color and color[0] is not None else i
+        series = line_series(name, xs, ys, SERIES_COLORS[n % len(SERIES_COLORS)], width=1.6)
         chart.addSeries(series)
         series.attachAxis(x_axis)
         series.attachAxis(y_axis)
@@ -421,7 +422,7 @@ def plot_chart(chart: QChart, spec, legend: bool = True, x_title: str | None = N
     """Draw a compare.Chart: lines, or grouped bars over its categories."""
     if spec.kind != "bar":
         plot_lines(
-            chart, spec.title, [(s.label, s.xs, s.ys) for s in spec.series],
+            chart, spec.title, [(s.label, s.xs, s.ys, s.color) for s in spec.series],
             spec.x_label if x_title is None else x_title, legend, spec.zero_line,
         )
         return

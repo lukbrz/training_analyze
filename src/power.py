@@ -43,7 +43,7 @@ DRIVETRAIN_LOSS_PCT = (1.5, 5.0)  # a trainer measuring after the chain reads th
 LAG_RANGE_S = 5
 SAME_METER_PCT = 1.0  # one meter recorded twice agrees within this (overall, and per 30 s median)
 RECORDING_AGREE_PCT = 1.0  # two recordings of one meter differing by more than this: worth a look
-DROPOUT_W = 50  # one recording at 0 W (or none) while the other has more than this: a dropout
+DROPOUT_W = metrics.DROPOUT_W  # one recording at 0 W (or none) while the other has more than this: a dropout
 
 
 def peak_label(seconds: int) -> str:
@@ -610,8 +610,8 @@ def recording_conclusions(c: Comparison) -> list[str]:
     else:
         out.append("No dropouts: both had a reading from the meter all the way.")
     if c.lag_s:
-        later, earlier, by = ("app", "Garmin's", c.lag_s) if c.lag_s > 0 else ("Garmin", "the app's", -c.lag_s)
-        out.append(f"The {later}'s readings come about {by} s later than {earlier} (recording delay or clocks): "
+        later, earlier, by = ("The app's", "Garmin's", c.lag_s) if c.lag_s > 0 else ("Garmin's", "the app's", -c.lag_s)
+        out.append(f"{later} readings come about {by} s later than {earlier} (recording delay or clocks): "
                    f"compared here after lining them up.")
     m5 = c.meter.peaks.get(5) if c.meter else None
     t5 = c.trainer.peaks.get(5) if c.trainer else None

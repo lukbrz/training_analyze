@@ -741,6 +741,7 @@ def laps_page(activity_id: str) -> None:
         try:
             await run.io_bound(session.ensure_records)
             report = await run.io_bound(session.power_report)
+            charts = await run.io_bound(session.power_charts)
         except Exception as e:
             status.set_text(f"Couldn't compute power metrics: {e}")
             return
@@ -753,6 +754,11 @@ def laps_page(activity_id: str) -> None:
                 ui.label(c.title).classes("font-semibold")
                 ui.html("<ul style='margin:0 0 0 1.2em; list-style:disc'>" + "".join(f"<li>{escape(line)}</li>" for line in c.conclusions) + "</ul>")
                 ui.label(display.comparison_facts(c)).classes("ta-status")
+            if charts:  # the sources over the ride: where they part (a click enlarges a chart)
+                with ui.row().classes("w-full gap-4 items-start ta-wrap"):
+                    for chart in charts:
+                        with ui.column().classes("gap-0").style("flex: 1 1 520px; min-width: 320px"):
+                            chart_panel(frame, chart, height="300px")
             with ui.row().classes("w-full gap-4 items-start ta-wrap"):
                 for table in display.power_tables(report):
                     wide = "Note" in table.columns  # (the metrics table's notes need the room)

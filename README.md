@@ -137,7 +137,7 @@ Marks on the watch's laps are saved. Marks on a split, on physical laps or on cl
 | `h` | Phase time/pace/power histograms |
 | `c` | Compare intervals |
 | `z` | HR and power zones |
-| `w` | Power: a ride's power metrics, and the power meter compared with the trainer (see below) |
+| `w` | Power: a ride's power metrics, and its power sources compared (see below); `g` there shows the sources over the ride (terminal app) |
 | `g` | Full-size map (desktop and web apps) |
 | `M` | Web app: hide or show the map beside the laps (the map button above it does the same). Drag the bar between the laps and the map to resize them; the web app remembers both |
 | `t` | Strength sets: exercise, reps, weight, volume and rest of each set (strength sessions) |
@@ -258,9 +258,18 @@ It then concludes in plain language. Some examples:
 
 Two recordings of one meter normally agree within a few tenths of a percent, so a bigger gap points at the recording (dropouts, or an app that smooths power), not at the meter.
 
+**All three at once.** With the Edge on the meter and TPV paired with both the meter and the trainer, the ride has three readings: Garmin's meter, the app's meter and the trainer. The Power tab then shows both comparisons, Garmin vs app first.
+
+**Charts of the sources.** A ride with two or three sources gets two charts on its Power tab, under the conclusions:
+
+- **Power by source:** each source's power over the ride, as 30 s averages.
+- **Gap to the power meter:** each other source minus the meter, as 60 s averages, with dropouts left out.
+
+Each source is shifted by its delay, so a point on the charts is the same moment for all of them. This shows where the sources part: for example, a trainer that reads lower in easy riding but higher in the efforts. Click a chart to enlarge it. In the terminal app, press `g` on the Power screen.
+
 RideCave's files don't say which sensor they read. The app counts such a recording as the power meter when it matches the Edge's meter within 1%; otherwise as the trainer. Older merged rides pick this up after Reprocess (`r`).
 
-All the ride's metrics use the power meter whenever it recorded (Garmin's recording, when there are two). `y` copies the whole report as text. The training export carries the same data: an activity's `power` block, its `dual` comparison (meter vs trainer) or `recordings` comparison (Garmin vs app) with conclusions, and each lap and split's `meter_w` / `trainer_w`.
+All the ride's metrics use the power meter whenever it recorded (Garmin's recording, when there are two). `y` copies the whole report as text. The training export carries the same data: an activity's `power` block, its `dual` comparison (meter vs trainer) or `recordings` comparison (Garmin vs app) with conclusions, and each lap and split's `meter_w` / `trainer_w` / `app_w`. These are averaged over the same seconds, the ones all the ride's sources recorded.
 
 Rides merged before this version don't know their power source until a Reprocess (`r`); they show it as "not recorded".
 

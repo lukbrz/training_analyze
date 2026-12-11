@@ -178,6 +178,18 @@ def grade_adjusted_speed(records: list[RecordPoint]) -> float | None:
     return adjusted / seconds if seconds else None
 
 
+DROPOUT_W = 50  # one recording of the power meter at 0 W (or none) while the other has more: a dropout
+
+
+def _recording_dropout(r: RecordPoint) -> bool:
+    """Whether one of the two recordings of the power meter (power_meter / power_meter_app)
+    lost it this second while the other had power."""
+    m, a = r.power_meter, r.power_meter_app
+    if a is None:
+        return False
+    return (not m and a > DROPOUT_W) or (not a and (m or 0) > DROPOUT_W)
+
+
 def segment_stats(records: list[RecordPoint], foot: bool) -> dict:
     """Exact statistics of a stretch of the record stream over its moving time (pauses —
     fit_parser.pause_mask — left out; zero-cadence samples also left out of cadence and
@@ -198,11 +210,17 @@ def segment_stats(records: list[RecordPoint], foot: bool) -> dict:
         "incline_pct": _mean([r.incline_pct for r in records if r.incline_pct is not None]),
         "balance_left_pct": _mean([r.balance_left_pct for r in records if r.balance_left_pct is not None]),
     }
-    # Both power sources (see power.py): each one's average over the seconds both recorded.
-    both = [r for r in records if r.power_meter is not None and r.power_trainer is not None]
-    if len(both) >= 10:
+    # Two or three power sources (see power.py) — the power meter as the bike computer recorded
+    # it, the trainer, the riding app's recording of the meter: each one's average over the
+    # same seconds, those all of them recorded (the app's dropouts, and the meter's, left out).
+    others = [a for a in ("power_trainer", "power_meter_app") if sum(getattr(r, a) is not None for r in records) >= 10]
+    both = [r for r in records if r.power_meter is not None and all(getattr(r, a) is not None for a in others)
+            and not _recording_dropout(r)]
+    if others and len(both) >= 10:
         out["meter_w"] = _mean([r.power_meter for r in both])
-        out["trainer_w"] = _mean([r.power_trainer for r in both])
+        for attr, key in (("power_trainer", "trainer_w"), ("power_meter_app", "app_w")):
+            if attr in others:
+                out[key] = _mean([getattr(r, attr) for r in both])
     out["moving_s"] = elapsed - paused_s
     if paused_s:
         out["paused_s"] = paused_s

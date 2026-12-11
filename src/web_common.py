@@ -511,12 +511,15 @@ def chart_options(spec, legend: bool = True, x_name: bool = True) -> dict:
         options["series"] = [{"type": "bar", "name": s.label, "data": [round(y, 1) for y in s.ys],
                               "color": SERIES_COLORS[(n + 1) % len(SERIES_COLORS)]} for n, s in enumerate(spec.series)]
     else:
-        # The data's own x range; its odd end value (596.56 s) left unlabelled.
-        options["xAxis"] = {**axis_style(type="value", name=x_label, nameLocation="middle", nameGap=25, min="dataMin", max="dataMax"),
+        # The data's own x range, from a whole number (a series starting 1 s in, at 0.017 min);
+        # its odd end value (596.56 s) left unlabelled.
+        options["xAxis"] = {**axis_style(type="value", name=x_label, nameLocation="middle", nameGap=25, max="dataMax"),
+                            ":min": "value => Math.floor(value.min)",
                             "axisLabel": {"color": COLORS["comment"], "showMaxLabel": False}}
         options["yAxis"] = axis_style(type="value", scale=not spec.zero_line, name=spec.y_label)
         options["series"] = [{"type": "line", "name": s.label, "showSymbol": False, "data": [[round(x, 3), round(y, 2)] for x, y in zip(s.xs, s.ys)],
-                              "lineStyle": {"width": 1.6}, "color": SERIES_COLORS[n % len(SERIES_COLORS)]} for n, s in enumerate(spec.series)]
+                              "lineStyle": {"width": 1.6},
+                              "color": SERIES_COLORS[(n if s.color is None else s.color) % len(SERIES_COLORS)]} for n, s in enumerate(spec.series)]
     if spec.zero_line and options["series"]:
         options["series"][0]["markLine"] = zero
     return options
